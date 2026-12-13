@@ -22,6 +22,7 @@ use crate::collab::markdown_import::markdown_to_blocks;
 use crate::collab::sanitize::sanitize_blocks_for;
 use crate::collab::{CollabError, CollabHub, CollabWrite, DocKey, DocKind, LinkPolicy};
 use crate::export::markdown::{KeepLinks, blocks_to_markdown};
+use crate::github::sync::{PushReason, canonical_content_hash, enqueue_push};
 
 const TRASH_RETENTION_MILLIS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
@@ -292,6 +293,8 @@ pub struct GithubWorkItem {
     pub description: String,
     pub kind: &'static str,
     pub state: &'static str,
+    /// GitHub's `state_reason`; `not_planned` maps a closed issue to a cancelled task.
+    pub state_reason: Option<&'static str>,
     pub state_changed: bool,
 }
 
@@ -1838,6 +1841,25 @@ impl TaskRepository {
             sub_issues::close_ancestors_in_tx(&mut tx, actor, parent_id, id, &mut auto_closed)
                 .await?;
         }
+        if interactive
+            && let Some(push_actor) =
+                github_push_actor_in_tx(&mut tx, workspace_id, Some(actor_id)).await?
+        {
+            // The worker checks the project's push_new_tasks setting, that the task is top-level
+            // and that it has no source URL yet.
+            enqueue_push(
+                &mut tx,
+                workspace_id,
+                id,
+                push_actor,
+                request_id,
+                PushReason::Created,
+                false,
+                now,
+            )
+            .await?;
+        }
+        enqueue_auto_closed_pushes(&mut tx, workspace_id, actor_id, &auto_closed, now).await?;
         let task = task_in_tx(&mut tx, workspace_id, id, false).await?;
         tx.commit().await?;
         Ok(TaskUpdateOutcome { task, auto_closed })
@@ -1848,6 +1870,32 @@ impl TaskRepository {
         workspace_id: Id,
         actor_id: Id,
         issue: GithubWorkItem,
+        request_id: &str,
+        now: TimestampMillis,
+    ) -> Result<Id, TaskError> {
+        self.sync_github_work_item_inner(workspace_id, actor_id, issue, false, request_id, now)
+            .await
+    }
+
+    /// Applies an explicit "Use GitHub version" pull, bypassing the conflict guard.
+    pub async fn pull_github_work_item(
+        &self,
+        workspace_id: Id,
+        actor_id: Id,
+        issue: GithubWorkItem,
+        request_id: &str,
+        now: TimestampMillis,
+    ) -> Result<Id, TaskError> {
+        self.sync_github_work_item_inner(workspace_id, actor_id, issue, true, request_id, now)
+            .await
+    }
+
+    async fn sync_github_work_item_inner(
+        &self,
+        workspace_id: Id,
+        actor_id: Id,
+        issue: GithubWorkItem,
+        force: bool,
         request_id: &str,
         now: TimestampMillis,
     ) -> Result<Id, TaskError> {
@@ -1890,13 +1938,26 @@ impl TaskRepository {
             issue.repository, issue.number
         );
         let status_category = match (issue.kind, issue.state) {
-            ("pull_request", "merged") | ("issue", "closed") => "completed",
+            ("pull_request", "merged") => "completed",
             ("pull_request", "closed") => "cancelled",
+            ("issue", "closed") if issue.state_reason == Some("not_planned") => "cancelled",
+            ("issue", "closed") => "completed",
             _ => "unstarted",
         };
         let existing = sqlx::query(
-            "SELECT github_issue_links.task_id, github_issue_links.kind, tasks.project_id, tasks.status_id, tasks.deleted_at FROM github_issue_links JOIN tasks ON tasks.id = github_issue_links.task_id WHERE github_issue_links.workspace_id = $1 AND repository = $2 AND issue_number = $3",
-        ).bind(workspace_id.to_string()).bind(&issue.repository).bind(issue.number).fetch_optional(&mut *tx).await?;
+            "SELECT github_issue_links.task_id, github_issue_links.kind, \
+             github_issue_links.synced_content_hash, github_issue_links.synced_state, \
+             github_issue_links.sync_conflict, github_issue_links.sync_paused, \
+             github_issue_links.remote_content_hash, github_issue_links.sync_error, \
+             tasks.project_id, tasks.status_id, tasks.deleted_at, tasks.title, tasks.description \
+             FROM github_issue_links JOIN tasks ON tasks.id = github_issue_links.task_id \
+             WHERE github_issue_links.workspace_id = $1 AND repository = $2 AND issue_number = $3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(&issue.repository)
+        .bind(issue.number)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(row) = &existing {
             let was_deleted = row.get::<Option<i64>, _>("deleted_at").is_some();
             let task_id = parse_id(row.get("task_id"))?;
@@ -1910,7 +1971,71 @@ impl TaskRepository {
                 return Err(TaskError::IntegrationConflict);
             }
             let current_status_id: String = row.get("status_id");
-            let status_id: String = if issue.state_changed || was_deleted {
+            let current_category = task_relations::status_category_in_tx(
+                &mut tx,
+                workspace_id,
+                parse_id(current_status_id.clone())?,
+            )
+            .await?;
+            let current_title: String = row.get("title");
+            let current_description: String = row.get("description");
+            let is_issue = issue.kind == "issue";
+            let force_apply = force || was_deleted;
+            let remote_hash = canonical_content_hash(&issue.title, &issue.description);
+            let local_hash = canonical_content_hash(&current_title, &current_description);
+            let synced_content: Option<String> = row.get("synced_content_hash");
+            let synced_state: Option<String> = row.get("synced_state");
+            let was_conflict = row.get::<Flag, _>("sync_conflict").0;
+            let previous_remote: Option<String> = row.get("remote_content_hash");
+            let previous_error: Option<String> = row.get("sync_error");
+            let (apply_content, content_conflict, new_synced_content) = if !is_issue {
+                (true, false, synced_content.clone())
+            } else {
+                match synced_content.as_deref() {
+                    None => (true, false, Some(remote_hash.clone())),
+                    Some(synced) if remote_hash == synced => {
+                        (force_apply, false, Some(synced.to_owned()))
+                    }
+                    Some(synced) if local_hash == synced => {
+                        (true, false, Some(remote_hash.clone()))
+                    }
+                    Some(_) if force_apply => (true, false, Some(remote_hash.clone())),
+                    Some(synced) => (false, true, Some(synced.to_owned())),
+                }
+            };
+            let remote_state = issue.state;
+            let local_state = if matches!(
+                current_category.as_str(),
+                "completed" | "cancelled" | "duplicate"
+            ) {
+                "closed"
+            } else {
+                "open"
+            };
+            let (apply_state, state_conflict, new_synced_state) = if !is_issue {
+                (true, false, synced_state.clone())
+            } else if !issue.state_changed && !force_apply && synced_state.is_some() {
+                // A content-only event leaves a known open/closed state alone, as before.
+                (false, false, synced_state.clone())
+            } else {
+                match synced_state.as_deref() {
+                    None => (true, false, Some(remote_state.to_owned())),
+                    Some(synced) if remote_state == synced => {
+                        (force_apply, false, Some(synced.to_owned()))
+                    }
+                    Some(synced) if local_state == synced => {
+                        (true, false, Some(remote_state.to_owned()))
+                    }
+                    Some(_) if force_apply => (true, false, Some(remote_state.to_owned())),
+                    Some(synced) => (false, true, Some(synced.to_owned())),
+                }
+            };
+            let resolved = apply_content || apply_state;
+            let new_conflict = content_conflict || state_conflict;
+            // An unresolved conflict must survive unrelated webhooks (for example a label edit)
+            // until the user explicitly chooses a side.
+            let conflict = new_conflict || (was_conflict && !resolved);
+            let status_id: String = if apply_state {
                 sqlx::query_scalar(
                         "SELECT id FROM task_statuses WHERE workspace_id = $1 AND project_id = $2 AND category = $3 ORDER BY position, id LIMIT 1",
                     ).bind(workspace_id.to_string()).bind(row.get::<String, _>("project_id"))
@@ -1918,6 +2043,16 @@ impl TaskRepository {
                         .unwrap_or_else(|| current_status_id.clone())
             } else {
                 current_status_id.clone()
+            };
+            let title = if apply_content {
+                issue.title.clone()
+            } else {
+                current_title.clone()
+            };
+            let description = if apply_content {
+                issue.description.clone()
+            } else {
+                current_description.clone()
             };
             let leaves_duplicate = current_status_id != status_id
                 && task_relations::status_category_in_tx(
@@ -1939,12 +2074,8 @@ impl TaskRepository {
                 }
                 _ => None,
             };
-            let stored_description: String =
-                sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
-                    .bind(task_id.to_string())
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if stored_description != issue.description {
+            let stored_description = current_description.clone();
+            if apply_content && stored_description != issue.description {
                 let members = members(&mut *tx, workspace_id).await?;
                 let blocks = sanitize_blocks_for(
                     &markdown_to_blocks(&issue.description, &members),
@@ -1961,9 +2092,9 @@ impl TaskRepository {
             }
             let changed = sqlx::query(
                     "UPDATE tasks SET title = $1, description = $2, source_url = $3, status_id = $4, deleted_at = NULL, version = version + 1, updated_at = $5 WHERE id = $6 AND workspace_id = $7 AND (deleted_at IS NOT NULL OR title != $8 OR description != $9 OR source_url IS DISTINCT FROM $10 OR status_id != $11)",
-                ).bind(&issue.title).bind(&issue.description).bind(&issue_url).bind(&status_id).bind(now.as_millis())
+                ).bind(&title).bind(&description).bind(&issue_url).bind(&status_id).bind(now.as_millis())
                     .bind(task_id.to_string()).bind(workspace_id.to_string())
-                    .bind(&issue.title).bind(&issue.description).bind(&issue_url).bind(&status_id).execute(&mut *tx).await?;
+                    .bind(&title).bind(&description).bind(&issue_url).bind(&status_id).execute(&mut *tx).await?;
             if let Some(parent_id) = orphaned_from {
                 // The UPDATE above always ran (the task was in the trash) and bumped the version.
                 sqlx::query("UPDATE tasks SET parent_task_id = NULL WHERE id = $1")
@@ -2046,12 +2177,46 @@ impl TaskRepository {
                 )
                 .await?;
             }
-            let resumed = sqlx::query("UPDATE github_issue_links SET sync_paused = 0, pull_state = $1 WHERE task_id = $2 AND (sync_paused != 0 OR pull_state IS DISTINCT FROM $3)")
-                    .bind(issue.state)
-                    .bind(task_id.to_string())
-                    .bind(issue.state)
-                    .execute(&mut *tx)
-                    .await?;
+            let remote_observation = if new_conflict {
+                Some(remote_hash.clone())
+            } else if conflict {
+                previous_remote.clone()
+            } else {
+                None
+            };
+            let conflict_error = if conflict {
+                Some(
+                    previous_error
+                        .as_deref()
+                        .filter(|_| !new_conflict)
+                        .unwrap_or("GitHub changed this issue while the task was edited."),
+                )
+            } else {
+                None
+            };
+            let synced_now = i64::from(resolved || force);
+            let resumed = sqlx::query(
+                "UPDATE github_issue_links SET sync_paused = 0, pull_state = $1, \
+                 synced_content_hash = $2, synced_state = $3, remote_content_hash = $4, \
+                 sync_conflict = $5, sync_error = $6, \
+                 synced_at = CASE WHEN $7 = 1 THEN COALESCE(synced_at, $8) ELSE synced_at END \
+                 WHERE task_id = $9 AND (sync_paused != 0 OR pull_state IS DISTINCT FROM $10 \
+                 OR synced_content_hash IS DISTINCT FROM $2 OR synced_state IS DISTINCT FROM $3 \
+                 OR remote_content_hash IS DISTINCT FROM $4 OR sync_conflict != $5 \
+                 OR sync_error IS DISTINCT FROM $6)",
+            )
+            .bind(issue.state)
+            .bind(new_synced_content.as_deref())
+            .bind(new_synced_state.as_deref())
+            .bind(remote_observation)
+            .bind(i64::from(conflict))
+            .bind(conflict_error)
+            .bind(synced_now)
+            .bind(now.as_millis())
+            .bind(task_id.to_string())
+            .bind(issue.state)
+            .execute(&mut *tx)
+            .await?;
             if resumed.rows_affected() > 0 && changed.rows_affected() == 0 {
                 record_principal_mutation(
                     &mut tx,
@@ -2328,6 +2493,26 @@ impl TaskRepository {
             )
             .await?;
         }
+        let push_changed = task_before.title != task_after.title
+            || task_before.description != task_after.description
+            || task_before.status_id != task_after.status_id;
+        if push_changed
+            && let Some(push_actor) =
+                github_push_actor_in_tx(&mut tx, workspace_id, Some(actor_id)).await?
+        {
+            enqueue_push(
+                &mut tx,
+                workspace_id,
+                update.id,
+                push_actor,
+                request_id,
+                PushReason::Updated,
+                false,
+                now,
+            )
+            .await?;
+        }
+        enqueue_auto_closed_pushes(&mut tx, workspace_id, actor_id, &auto_closed, now).await?;
         // Re-read: the automation may have changed this task's sub-issue counts.
         let task = task_in_tx(&mut tx, workspace_id, update.id, false).await?;
         tx.commit().await?;
@@ -2389,8 +2574,10 @@ impl TaskRepository {
         // Each item's before/after pair brackets its own write only; the automation runs after
         // every write, so its result never depends on the order of the items.
         let mut snapshots = Vec::with_capacity(updates.len());
+        let mut push_changes = Vec::with_capacity(updates.len());
         for update in updates {
             let before = sub_issues::snapshot_in_tx(&mut tx, update.id).await?;
+            let task_before = task_in_tx(&mut tx, workspace_id, update.id, false).await?;
             let blocks = update_task_in_tx(
                 &mut tx,
                 workspace_id,
@@ -2405,6 +2592,13 @@ impl TaskRepository {
                 collab.replace(&mut tx, blocks, actor_id, now).await?;
             }
             let after = sub_issues::snapshot_in_tx(&mut tx, update.id).await?;
+            let task_after = task_in_tx(&mut tx, workspace_id, update.id, false).await?;
+            push_changes.push((
+                update.id,
+                task_before.title != task_after.title
+                    || task_before.description != task_after.description
+                    || task_before.status_id != task_after.status_id,
+            ));
             snapshots.push(before.zip(after));
         }
         record_mutation(
@@ -2441,6 +2635,26 @@ impl TaskRepository {
                 .await?;
             }
         }
+        if let Some(push_actor) =
+            github_push_actor_in_tx(&mut tx, workspace_id, Some(actor_id)).await?
+        {
+            for (task_id, changed) in &push_changes {
+                if *changed {
+                    enqueue_push(
+                        &mut tx,
+                        workspace_id,
+                        *task_id,
+                        push_actor,
+                        request_id,
+                        PushReason::Updated,
+                        false,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+        enqueue_auto_closed_pushes(&mut tx, workspace_id, actor_id, &auto_closed, now).await?;
         let mut tasks = Vec::with_capacity(updates.len());
         for update in updates {
             tasks.push(task_in_tx(&mut tx, workspace_id, update.id, false).await?);
@@ -2626,6 +2840,7 @@ impl TaskRepository {
             let mut auto_closed = Vec::new();
             sub_issues::close_ancestors_in_tx(tx, actor, parent_id, task_id, &mut auto_closed)
                 .await?;
+            enqueue_auto_closed_pushes(tx, workspace_id, actor_id, &auto_closed, now).await?;
         }
         Ok(())
     }
@@ -3164,21 +3379,22 @@ pub(super) async fn update_task_in_tx(
     let moves_project = project_id != current.project_id;
     let edits_content = update.changes.title.is_some() || update.changes.changes_description();
     if edits_content || moves_project {
-        let Flag(linked) = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2)",
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2",
         )
         .bind(workspace_id.to_string())
         .bind(update.id.to_string())
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        if linked {
-            // GitHub sync finds the task through its project's repository connection; in
-            // another project the next sync would conflict, so a move is refused too.
-            return Err(if edits_content {
-                TaskError::GithubContentReadOnly
-            } else {
-                TaskError::GithubLinkedMove
-            });
+        if let Some(kind) = kind {
+            // Pull-request tasks stay read-only; issue-linked tasks are two-way. GitHub sync finds
+            // the task through its project's repository connection, so a move is still refused.
+            if edits_content && kind == "pull_request" {
+                return Err(TaskError::GithubContentReadOnly);
+            }
+            if moves_project {
+                return Err(TaskError::GithubLinkedMove);
+            }
         }
     }
     // Only these changes can move the task into or out of the Duplicate status.
@@ -4246,6 +4462,19 @@ pub(crate) async fn project_task_description(
         )
         .await?;
     }
+    if let Some(push_actor) = github_push_actor_in_tx(tx, workspace_id, editor).await? {
+        enqueue_push(
+            tx,
+            workspace_id,
+            task_id,
+            push_actor,
+            request_id,
+            PushReason::Updated,
+            false,
+            now,
+        )
+        .await?;
+    }
     Ok(true)
 }
 
@@ -4273,6 +4502,65 @@ pub(super) async fn record_mutation(
         now,
     )
     .await?;
+    Ok(())
+}
+
+/// The member who acts for an automatic GitHub push. A known editor is used when still a member;
+/// otherwise the workspace's first owner keeps the audit row attributable.
+async fn github_push_actor_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    workspace_id: Id,
+    preferred: Option<Id>,
+) -> Result<Option<Id>, sqlx::Error> {
+    if let Some(preferred) = preferred {
+        let Flag(member) = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memberships WHERE workspace_id = $1 AND user_id = $2)",
+        )
+        .bind(workspace_id.to_string())
+        .bind(preferred.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        if member {
+            return Ok(Some(preferred));
+        }
+    }
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM memberships WHERE workspace_id = $1 AND role = 'owner' \
+         ORDER BY created_at, user_id LIMIT 1",
+    )
+    .bind(workspace_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(owner.and_then(|owner| owner.parse().ok()))
+}
+
+/// Enqueues one push per parent the sub-issue automation closed.
+async fn enqueue_auto_closed_pushes(
+    tx: &mut Transaction<'_, Any>,
+    workspace_id: Id,
+    actor_id: Id,
+    auto_closed: &[AutoClosed],
+    now: TimestampMillis,
+) -> Result<(), TaskError> {
+    if auto_closed.is_empty() {
+        return Ok(());
+    }
+    let Some(actor_id) = github_push_actor_in_tx(tx, workspace_id, Some(actor_id)).await? else {
+        return Ok(());
+    };
+    for closed in auto_closed {
+        enqueue_push(
+            tx,
+            workspace_id,
+            closed.id,
+            actor_id,
+            "task-automation",
+            PushReason::Updated,
+            false,
+            now,
+        )
+        .await?;
+    }
     Ok(())
 }
 

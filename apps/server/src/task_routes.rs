@@ -15,9 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 
+use crate::audit::{self, AuditOutcome};
 use crate::auth_routes::{CookieMode, request_session};
+use crate::billing::WorkspaceAccess;
+use crate::billing::guard::READ_ONLY_DETAIL;
+use crate::github::sync::{PushReason, enqueue_pull, enqueue_push};
+use crate::repositories::billing;
 use crate::repositories::billing::TrialLimitReached;
 use crate::repositories::identity::{AuthenticatedSession, IdentityRepository};
+use crate::repositories::membership;
 use crate::repositories::sub_issues::AutoClosed;
 use crate::repositories::task_filter::{
     self, Condition, FilterField, FilterGroup, FilterNode, FilterOperator, GroupOp, OrderBy,
@@ -159,6 +165,14 @@ pub fn task_router(state: TaskState) -> Router {
         .route(
             "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github-links",
             get(list_github_links),
+        )
+        .route(
+            "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github",
+            post(push_task_github),
+        )
+        .route(
+            "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github/resolve",
+            post(resolve_task_github),
         )
         .route(
             "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/restore",
@@ -1269,6 +1283,21 @@ pub struct GithubLink {
     url: String,
     state: String,
     source: bool,
+    origin: String,
+    sync_error: Option<String>,
+    sync_conflict: bool,
+    last_synced_at: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct GithubQueued {
+    queued: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubResolveBody {
+    resolution: String,
 }
 
 #[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github-links", params(("workspace_id" = String, Path), ("task_id" = String, Path)), responses((status = 200, body = Vec<GithubLink>)))]
@@ -1287,7 +1316,7 @@ pub(crate) async fn list_github_links(
         .get_task(workspace_id, task_id, actor_id)
         .await
         .map_err(|error| task_problem(error, instance.clone(), request_id.as_ref()))?;
-    let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, 'https://github.com/' || repository || CASE kind WHEN 'pull_request' THEN '/pull/' ELSE '/issues/' END || issue_number AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, url, state, 0 AS source FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
+    let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, 'https://github.com/' || repository || CASE kind WHEN 'pull_request' THEN '/pull/' ELSE '/issues/' END || issue_number AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN sync_conflict = 1 THEN 'conflict' WHEN sync_error IS NOT NULL THEN 'error' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source, origin, sync_error, sync_conflict, synced_at AS last_synced_at FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, url, state, 0 AS source, 'github' AS origin, NULL AS sync_error, 0 AS sync_conflict, NULL AS last_synced_at FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
         .bind(workspace_id.to_string()).bind(task_id.to_string())
         .bind(workspace_id.to_string()).bind(task_id.to_string())
         .fetch_all(state.tasks.database().pool()).await
@@ -1300,9 +1329,340 @@ pub(crate) async fn list_github_links(
                 url: row.get("url"),
                 state: row.get("state"),
                 source: row.get::<i64, _>("source") != 0,
+                origin: row.get("origin"),
+                sync_error: row.get("sync_error"),
+                sync_conflict: row.get::<i64, _>("sync_conflict") != 0,
+                last_synced_at: row.get("last_synced_at"),
             })
             .collect(),
     ))
+}
+
+/// Resolves the task of a GitHub write, refusing a task outside the caller's access. The task may
+/// be in the trash; the caller decides how to report that.
+async fn github_task_write_target(
+    state: &TaskState,
+    workspace_id: Id,
+    actor_id: Id,
+    task: &str,
+    instance: &str,
+    request_id: Option<&Extension<RequestId>>,
+) -> Result<(Id, Id, bool), ApiError> {
+    let task_id = state
+        .tasks
+        .resolve_task_id(workspace_id, task)
+        .await
+        .map_err(|error| task_problem(error, instance.to_owned(), request_id))?;
+    let actor = membership::actor(state.tasks.database().pool(), workspace_id, actor_id)
+        .await
+        .map_err(|_| ApiError::internal(instance.to_owned(), request_id))?;
+    if actor.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "task_resource_not_found",
+            "Task resource not found",
+            "The requested task resource was not found.",
+            instance,
+            request_id,
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT t.project_id, t.deleted_at FROM tasks t \
+         JOIN projects p ON p.id = t.project_id AND p.deleted_at IS NULL \
+         WHERE t.id = $1 AND t.workspace_id = $2",
+    )
+    .bind(task_id.to_string())
+    .bind(workspace_id.to_string())
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(instance.to_owned(), request_id))?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "task_resource_not_found",
+            "Task resource not found",
+            "The requested task resource was not found.",
+            instance,
+            request_id,
+        )
+    })?;
+    let project_id: Id = row
+        .get::<String, _>("project_id")
+        .parse()
+        .map_err(|_| ApiError::internal(instance.to_owned(), request_id))?;
+    let trashed = row.get::<Option<i64>, _>("deleted_at").is_some();
+    Ok((task_id, project_id, trashed))
+}
+
+async fn require_writable_workspace(
+    state: &TaskState,
+    workspace_id: Id,
+    instance: &str,
+    request_id: Option<&Extension<RequestId>>,
+) -> Result<(), ApiError> {
+    match billing::write_access(state.tasks.database(), workspace_id).await {
+        Ok(WorkspaceAccess::ReadOnly) => Err(ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "workspace_read_only",
+            "Workspace is read-only",
+            READ_ONLY_DETAIL,
+            instance,
+            request_id,
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(ApiError::internal(instance.to_owned(), request_id)),
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github", params(("workspace_id" = String, Path), ("task_id" = String, Path)), responses((status = 202, body = GithubQueued)))]
+pub(crate) async fn push_task_github(
+    State(state): State<TaskState>,
+    Path((workspace, task)): Path<(String, String)>,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+) -> Result<(StatusCode, Json<GithubQueued>), ApiError> {
+    let instance = format!("/api/v1/workspaces/{workspace}/tasks/{task}/github");
+    let (workspace_id, actor_id) =
+        scope(&state, &headers, &workspace, &instance, request_id.as_ref()).await?;
+    require_writable_workspace(&state, workspace_id, &instance, request_id.as_ref()).await?;
+    let (task_id, project_id, trashed) = github_task_write_target(
+        &state,
+        workspace_id,
+        actor_id,
+        &task,
+        &instance,
+        request_id.as_ref(),
+    )
+    .await?;
+    if trashed {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_task_trashed",
+            "Task is in the trash",
+            "Restore this task before you create a GitHub issue for it.",
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    let connection: Option<String> = sqlx::query_scalar(
+        "SELECT repository FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(workspace_id.to_string())
+    .bind(project_id.to_string())
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    let Some(repository) = connection else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_not_connected",
+            "GitHub is not connected",
+            "Connect this project to a GitHub repository first.",
+            instance,
+            request_id.as_ref(),
+        ));
+    };
+    let link: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2",
+    )
+    .bind(workspace_id.to_string())
+    .bind(task_id.to_string())
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    if let Some(kind) = link {
+        let (code, detail) = if kind == "pull_request" {
+            (
+                "github_pr_linked",
+                "This task is linked to a GitHub pull request, which syncs inbound only.",
+            )
+        } else {
+            (
+                "github_already_linked",
+                "This task is already linked to a GitHub issue.",
+            )
+        };
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code,
+            "GitHub link conflict",
+            detail,
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    let now = TimestampMillis::now();
+    let mut tx = state
+        .tasks
+        .database()
+        .immediate_transaction()
+        .await
+        .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    let queued = enqueue_push(
+        &mut tx,
+        workspace_id,
+        task_id,
+        actor_id,
+        request_id_value(request_id.as_ref()),
+        PushReason::Manual,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    if !queued {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_not_connected",
+            "GitHub is not connected",
+            "Connect this project to a GitHub repository first.",
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    audit::record(
+        &mut tx,
+        workspace_id,
+        Some(actor_id),
+        "github.issue.push.queued",
+        AuditOutcome::Success,
+        "task",
+        Some(task_id),
+        request_id_value(request_id.as_ref()),
+        serde_json::json!({
+            "repository": repository,
+            "task_id": task_id.to_string(),
+            "reason": "manual",
+        }),
+        now,
+    )
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    tx.commit()
+        .await
+        .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    Ok((StatusCode::ACCEPTED, Json(GithubQueued { queued: true })))
+}
+
+#[utoipa::path(post, path = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github/resolve", params(("workspace_id" = String, Path), ("task_id" = String, Path)), request_body = GithubResolveBody, responses((status = 202, body = GithubQueued)))]
+pub(crate) async fn resolve_task_github(
+    State(state): State<TaskState>,
+    Path((workspace, task)): Path<(String, String)>,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+    ApiJson(body): ApiJson<GithubResolveBody>,
+) -> Result<(StatusCode, Json<GithubQueued>), ApiError> {
+    let instance = format!("/api/v1/workspaces/{workspace}/tasks/{task}/github/resolve");
+    let (workspace_id, actor_id) =
+        scope(&state, &headers, &workspace, &instance, request_id.as_ref()).await?;
+    require_writable_workspace(&state, workspace_id, &instance, request_id.as_ref()).await?;
+    let keep_orbit = match body.resolution.as_str() {
+        "orbit" => true,
+        "github" => false,
+        _ => {
+            return Err(validation("resolution", &instance, request_id.as_ref()));
+        }
+    };
+    let (task_id, _, trashed) = github_task_write_target(
+        &state,
+        workspace_id,
+        actor_id,
+        &task,
+        &instance,
+        request_id.as_ref(),
+    )
+    .await?;
+    if trashed {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "task_resource_not_found",
+            "Task resource not found",
+            "The requested task resource was not found.",
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    let conflict: Option<i64> = sqlx::query_scalar(
+        "SELECT sync_conflict FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 \
+         AND kind = 'issue'",
+    )
+    .bind(workspace_id.to_string())
+    .bind(task_id.to_string())
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    if conflict != Some(1) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_no_conflict",
+            "No GitHub conflict",
+            "This task has no GitHub sync conflict to resolve.",
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    let now = TimestampMillis::now();
+    let mut tx = state
+        .tasks
+        .database()
+        .immediate_transaction()
+        .await
+        .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    let queued = if keep_orbit {
+        enqueue_push(
+            &mut tx,
+            workspace_id,
+            task_id,
+            actor_id,
+            request_id_value(request_id.as_ref()),
+            PushReason::Resolve,
+            true,
+            now,
+        )
+        .await
+    } else {
+        enqueue_pull(
+            &mut tx,
+            workspace_id,
+            task_id,
+            actor_id,
+            request_id_value(request_id.as_ref()),
+            now,
+        )
+        .await
+    }
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    if !queued {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_not_connected",
+            "GitHub is not connected",
+            "Connect this project to a GitHub repository first.",
+            instance,
+            request_id.as_ref(),
+        ));
+    }
+    audit::record(
+        &mut tx,
+        workspace_id,
+        Some(actor_id),
+        "github.issue.conflict.resolved",
+        AuditOutcome::Success,
+        "task",
+        Some(task_id),
+        request_id_value(request_id.as_ref()),
+        serde_json::json!({
+            "resolution": body.resolution,
+            "task_id": task_id.to_string(),
+        }),
+        now,
+    )
+    .await
+    .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    tx.commit()
+        .await
+        .map_err(|_| ApiError::internal(instance.clone(), request_id.as_ref()))?;
+    Ok((StatusCode::ACCEPTED, Json(GithubQueued { queued: true })))
 }
 
 #[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/activity", params(PageQuery, ("workspace_id" = String, Path), ("task_id" = String, Path)), responses((status = 200, body = Page<crate::audit::AuditEvent>)))]
@@ -2473,6 +2833,20 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn internal(
+        instance: impl Into<String>,
+        request_id: Option<&Extension<RequestId>>,
+    ) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Internal server error",
+            "An unexpected error occurred. Use the request ID when contacting support.",
+            instance,
+            request_id,
+        )
+    }
+
     /// The same problem with a detail made at run time, such as the position of an invalid value.
     pub(crate) fn with_detail(mut self, detail: String) -> Self {
         self.body.detail = detail.into();

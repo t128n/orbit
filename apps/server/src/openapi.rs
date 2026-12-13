@@ -151,6 +151,9 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
         crate::integration_routes::github_project_settings,
         crate::integration_routes::save_github_project_connection,
         crate::integration_routes::delete_github_project_connection,
+        crate::integration_routes::start_github_import,
+        crate::integration_routes::github_import_status,
+        crate::integration_routes::cancel_github_import,
         crate::integration_routes::start_github_manifest,
         crate::task_routes::list_projects,
         crate::task_routes::create_project,
@@ -175,6 +178,8 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
         crate::task_routes::create_task_relation,
         crate::task_routes::delete_task_relation,
         crate::task_routes::list_github_links,
+        crate::task_routes::push_task_github,
+        crate::task_routes::resolve_task_github,
         crate::task_routes::list_task_activity,
         crate::task_routes::create_task,
         crate::task_routes::update_task,
@@ -799,7 +804,11 @@ fn problem_responses(operation_id: &str) -> BTreeMap<&'static str, String> {
             add_code(&mut responses, "422", "github_repository_not_installed");
             add_code(&mut responses, "422", "invalid_github_connection");
             add_code(&mut responses, "409", "github_label_conflict");
+            if operation_id == "save_github_project_connection" {
+                add_code(&mut responses, "409", "github_connection_mode_conflict");
+            }
         }
+        id if github_import_operation(id) => github_import_errors(id, &mut responses),
         "start_github_manifest" => {
             add_code(&mut responses, "403", "github_manager_required");
             add_code(&mut responses, "404", "github_workspace_not_found");
@@ -1203,6 +1212,32 @@ fn invalid_request_operation(operation_id: &str) -> bool {
     )
 }
 
+fn github_import_operation(operation_id: &str) -> bool {
+    matches!(
+        operation_id,
+        "start_github_import" | "github_import_status" | "cancel_github_import"
+    )
+}
+
+fn github_import_errors(
+    operation_id: &str,
+    responses: &mut BTreeMap<&'static str, Vec<&'static str>>,
+) {
+    add_code(responses, "403", "github_manager_required");
+    add_code(responses, "404", "github_project_not_found");
+    if matches!(
+        operation_id,
+        "github_import_status" | "cancel_github_import"
+    ) {
+        add_code(responses, "404", "github_import_not_found");
+    }
+    if operation_id == "start_github_import" {
+        add_code(responses, "409", "github_import_running");
+        add_code(responses, "409", "github_not_connected");
+        add_code(responses, "402", "workspace_read_only");
+    }
+}
+
 fn notion_import_operation(operation_id: &str) -> bool {
     matches!(
         operation_id,
@@ -1424,6 +1459,9 @@ fn task_operation(operation_id: &str) -> bool {
             | "list_task_relations"
             | "create_task_relation"
             | "delete_task_relation"
+            | "list_github_links"
+            | "push_task_github"
+            | "resolve_task_github"
             | "create_task"
             | "update_task"
             | "bulk_tasks"
@@ -1524,6 +1562,19 @@ fn task_errors(operation_id: &str, responses: &mut BTreeMap<&'static str, Vec<&'
     }
     if matches!(operation_id, "update_comment" | "delete_comment") {
         add_code(responses, "403", "task_action_forbidden");
+    }
+    if operation_id == "push_task_github" {
+        add_code(responses, "402", "workspace_read_only");
+        add_code(responses, "409", "github_task_trashed");
+        add_code(responses, "409", "github_not_connected");
+        add_code(responses, "409", "github_already_linked");
+        add_code(responses, "409", "github_pr_linked");
+    }
+    if operation_id == "resolve_task_github" {
+        add_code(responses, "402", "workspace_read_only");
+        add_code(responses, "409", "github_no_conflict");
+        add_code(responses, "409", "github_not_connected");
+        add_code(responses, "422", "validation_failed");
     }
 }
 

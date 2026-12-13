@@ -13,12 +13,13 @@ use super::{DocKind, LinkPolicy};
 use crate::repositories::tasks::{TaskError, project_task_description};
 
 /// The task's workspace and lock state; `None` when the task does not exist. A task linked to a
-/// GitHub issue is locked: GitHub sync writes its text.
+/// GitHub pull request is locked: pull requests remain inbound-only. Issue-linked tasks are
+/// editable and sync two ways.
 pub(super) async fn meta(pool: &AnyPool, id: Id) -> Result<Option<(Id, bool)>, CollabError> {
     let Some(row) = sqlx::query(
         "SELECT workspace_id, \
-         EXISTS (SELECT 1 FROM github_issue_links WHERE github_issue_links.task_id = tasks.id) \
-         AS locked FROM tasks WHERE id = $1",
+         EXISTS (SELECT 1 FROM github_issue_links WHERE github_issue_links.task_id = tasks.id \
+         AND github_issue_links.kind = 'pull_request') AS locked FROM tasks WHERE id = $1",
     )
     .bind(id.to_string())
     .fetch_optional(pool)

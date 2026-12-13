@@ -13,7 +13,7 @@ use orbit_server::integration_routes::{IntegrationState, integration_router};
 use orbit_server::repositories::api_tokens::{ApiTokenRepository, ApiTokenScope};
 use orbit_server::repositories::identity::{IdentityRepository, SetupRequest};
 use orbit_server::repositories::tasks::{
-    CommentContent, GithubWorkItem, TaskRepository, TokenActor,
+    CommentContent, CreateTask, GithubWorkItem, TaskRepository, TokenActor,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1091,6 +1091,7 @@ async fn members_read_github_settings_but_cannot_change_them() {
     assert_eq!(response_json(settings).await["can_manage"], false);
 
     let register = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1106,6 +1107,28 @@ async fn members_read_github_settings_but_cannot_change_them() {
     assert_eq!(register.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         response_json(register).await["code"],
+        "github_manager_required"
+    );
+
+    let import = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/workspaces/{}/projects/{}/github/import",
+                    fixture.workspace_id, fixture.project_id
+                ))
+                .header(header::COOKIE, &member_cookie)
+                .header(header::ORIGIN, "https://orbit.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(import).await["code"],
         "github_manager_required"
     );
 }
@@ -1722,6 +1745,463 @@ struct Fixture {
     session_cookie: String,
 }
 
+/// A router with GitHub settings and an installed App and repository (`acme/repo`, App 77,
+/// installation 1234) whose webhook secret is `hook-secret`, as [`github_request`] signs.
+async fn github_stack(fixture: &Fixture) -> axum::Router {
+    let state = IntegrationState::new(
+        Arc::new(fixture.tokens.clone()),
+        Arc::new(TaskRepository::new((*fixture.database).clone())),
+    )
+    .with_github_settings(
+        Arc::new(IdentityRepository::new((*fixture.database).clone())),
+        CookieMode::secure(),
+        "https://orbit.test".to_owned(),
+        false,
+        Some([7u8; 32]),
+    );
+    let app = integration_router(state).layer(HttpPlatformLayer::new(OriginPolicy::new(
+        "https://orbit.test",
+    )));
+    let secret = encrypt_for_test(&[7u8; 32], "hook-secret");
+    let private_key = encrypt_for_test(&[7u8; 32], "private-key");
+    sqlx::query("INSERT INTO github_apps (workspace_id, app_id, slug, private_key_encrypted, webhook_secret_encrypted, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+        .bind(fixture.workspace_id.to_string())
+        .bind(77)
+        .bind("orbit-test")
+        .bind(&private_key)
+        .bind(&secret)
+        .bind(TimestampMillis::now().as_millis())
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let install = json!({"action":"created","installation":{"id":1234,"app_id":77,"account":{"login":"acme"}},"repositories":[{"full_name":"acme/repo"}]});
+    assert_eq!(
+        app.clone()
+            .oneshot(github_request("installation", install, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    app
+}
+
+fn connection_request(
+    fixture: &Fixture,
+    project: &orbit_platform::Id,
+    label: Option<&str>,
+    import_all_issues: bool,
+) -> Request<Body> {
+    let mut body = json!({
+        "installation_id": 1234,
+        "repository": "acme/repo",
+        "import_all_issues": import_all_issues,
+        "push_new_tasks": false,
+    });
+    if let Some(label) = label {
+        body["label"] = json!(label);
+    }
+    Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/api/v1/workspaces/{}/projects/{project}/github",
+            fixture.workspace_id
+        ))
+        .header(header::COOKIE, &fixture.session_cookie)
+        .header(header::ORIGIN, "https://orbit.test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn github_connection_modes_validate_and_reject_conflicts() {
+    let fixture = fixture().await;
+    let app = github_stack(&fixture).await;
+    let path = format!(
+        "/api/v1/workspaces/{}/projects/{}/github",
+        fixture.workspace_id, fixture.project_id
+    );
+
+    let empty_label = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &fixture.project_id,
+            Some(""),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty_label.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let all_issues = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &fixture.project_id,
+            None,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(all_issues.status(), StatusCode::OK);
+    let settings = response_json(all_issues).await;
+    assert_eq!(settings["import_all_issues"], true);
+    assert_eq!(settings["label"], "");
+
+    let second_project = TaskRepository::new((*fixture.database).clone())
+        .create_project(
+            fixture.workspace_id,
+            fixture.user_id,
+            "Platform".to_owned(),
+            "PLAT".to_owned(),
+            "#7c3aed".to_owned(),
+            "create-project",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let second_all = app
+        .clone()
+        .oneshot(connection_request(&fixture, &second_project.id, None, true))
+        .await
+        .unwrap();
+    assert_eq!(second_all.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(second_all).await["code"],
+        "github_connection_mode_conflict"
+    );
+    let second_labelled = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &second_project.id,
+            Some("Platform"),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second_labelled.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(second_labelled).await["code"],
+        "github_connection_mode_conflict"
+    );
+
+    let labelled = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &fixture.project_id,
+            Some("Orbit"),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(labelled.status(), StatusCode::OK);
+    assert_eq!(response_json(labelled).await["import_all_issues"], false);
+
+    let duplicate_label = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &second_project.id,
+            Some("Orbit"),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(duplicate_label.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(duplicate_label).await["code"],
+        "github_label_conflict"
+    );
+    let other_label = app
+        .clone()
+        .oneshot(connection_request(
+            &fixture,
+            &second_project.id,
+            Some("Platform"),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other_label.status(), StatusCode::OK);
+    let _ = path;
+}
+
+#[tokio::test]
+async fn github_webhooks_link_a_marked_task_and_sync_all_issues_mode() {
+    let fixture = fixture().await;
+    let app = github_stack(&fixture).await;
+    let connection = connection_request(&fixture, &fixture.project_id, None, true);
+    assert_eq!(
+        app.clone().oneshot(connection).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let status_id: String = sqlx::query_scalar(
+        "SELECT id FROM task_statuses WHERE project_id = $1 ORDER BY position LIMIT 1",
+    )
+    .bind(fixture.project_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    let created = TaskRepository::new((*fixture.database).clone())
+        .create_task(
+            fixture.workspace_id,
+            fixture.user_id,
+            CreateTask {
+                project_id: fixture.project_id,
+                status_id: status_id.parse().unwrap(),
+                title: "Marked task".to_owned(),
+                description: "Local body".to_owned(),
+                description_json: None,
+                source_url: None,
+                priority: "none".to_owned(),
+                position: None,
+                assignee_ids: Vec::new(),
+                label_ids: Vec::new(),
+                due_start_at: None,
+                due_at: None,
+                parent_task_id: None,
+            },
+            "create-marked",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let marked_id = created.task.id;
+    let issue = json!({
+        "action":"opened","installation":{"id":1234},"repository":{"full_name":"acme/repo"},
+        "issue":{"number":30,"title":"Remote title",
+            "body":format!("Remote body\n\n<!-- orbit-task:{marked_id} -->"),
+            "state":"open","labels":[]}
+    });
+    let response = app
+        .clone()
+        .oneshot(github_request("issues", issue, true))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let link: (String, String) = sqlx::query_as(
+        "SELECT task_id, origin FROM github_issue_links WHERE repository = 'acme/repo' AND issue_number = 30",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(link.0, marked_id.to_string());
+    assert_eq!(link.1, "orbit");
+    let marked: (String, String) =
+        sqlx::query_as("SELECT title, description FROM tasks WHERE id = $1")
+            .bind(marked_id.to_string())
+            .fetch_one(fixture.database.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        marked,
+        ("Remote title".to_owned(), "Remote body".to_owned())
+    );
+    let snapshots: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT synced_content_hash, synced_state FROM github_issue_links \
+         WHERE repository = 'acme/repo' AND issue_number = 30",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert!(snapshots.0.is_some());
+    assert_eq!(snapshots.1.as_deref(), Some("open"));
+    let duplicates: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE source_url = 'https://github.com/acme/repo/issues/30'",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(duplicates, 1);
+
+    let closed = json!({
+        "action":"closed","installation":{"id":1234},"repository":{"full_name":"acme/repo"},
+        "issue":{"number":31,"title":"Old closed issue","body":"","state":"closed","labels":[]}
+    });
+    assert_eq!(
+        app.clone()
+            .oneshot(github_request("issues", closed, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let old_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE source_url = 'https://github.com/acme/repo/issues/31'",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(old_tasks, 0);
+
+    let pull = json!({
+        "action":"opened","number":32,"installation":{"id":1234},"repository":{"full_name":"acme/repo"},
+        "pull_request":{"number":32,"title":"Unlabelled PR","body":"","state":"open","merged":false,"labels":[]}
+    });
+    assert_eq!(
+        app.clone()
+            .oneshot(github_request("pull_request", pull, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let pull_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE source_url = 'https://github.com/acme/repo/pull/32'",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(pull_tasks, 0);
+
+    let unlabelled = json!({
+        "action":"opened","installation":{"id":1234},"repository":{"full_name":"acme/repo"},
+        "issue":{"number":33,"title":"Unlabelled issue","body":"Body","state":"open","labels":[]}
+    });
+    assert_eq!(
+        app.clone()
+            .oneshot(github_request("issues", unlabelled, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let created_issue: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE source_url = 'https://github.com/acme/repo/issues/33'",
+    )
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(created_issue, 1);
+
+    let closed_marked = json!({
+        "action":"closed","installation":{"id":1234},"repository":{"full_name":"acme/repo"},
+        "issue":{"number":30,"title":"Remote title","body":"Remote body","state":"closed","labels":[]}
+    });
+    assert_eq!(
+        app.clone()
+            .oneshot(github_request("issues", closed_marked, true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let category: String = sqlx::query_scalar(
+        "SELECT s.category FROM tasks t JOIN task_statuses s ON s.id = t.status_id WHERE t.id = $1",
+    )
+    .bind(marked_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(category, "completed");
+}
+
+#[tokio::test]
+async fn github_import_routes_start_report_and_cancel() {
+    let fixture = fixture().await;
+    let app = github_stack(&fixture).await;
+    let connection = connection_request(&fixture, &fixture.project_id, Some("Orbit"), false);
+    assert_eq!(
+        app.clone().oneshot(connection).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let path = format!(
+        "/api/v1/workspaces/{}/projects/{}/github/import",
+        fixture.workspace_id, fixture.project_id
+    );
+    let start = |body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header(header::COOKIE, &fixture.session_cookie)
+            .header(header::ORIGIN, "https://orbit.test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let started = app
+        .clone()
+        .oneshot(start(json!({"include_closed":true})))
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let started = response_json(started).await;
+    assert_eq!(started["status"], "queued");
+    assert_eq!(started["include_closed"], true);
+    assert_eq!(started["next_cursor"], Value::Null);
+    let import_id = started["id"].as_str().unwrap().to_owned();
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'github.issue.import' AND workspace_id = $1",
+    )
+    .bind(fixture.workspace_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+
+    let again = app
+        .clone()
+        .oneshot(start(json!({"include_closed":false})))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert_eq!(response_json(again).await["code"], "github_import_running");
+
+    let latest = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&path)
+                .header(header::COOKIE, &fixture.session_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest.status(), StatusCode::OK);
+    assert_eq!(response_json(latest).await["id"], import_id);
+
+    let cancel_path = format!("{path}/{import_id}/cancel");
+    let cancelled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&cancel_path)
+                .header(header::COOKIE, &fixture.session_cookie)
+                .header(header::ORIGIN, "https://orbit.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(cancelled).await["status"], "cancelled");
+
+    let unknown = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{path}/not-an-import/cancel"))
+                .header(header::COOKIE, &fixture.session_cookie)
+                .header(header::ORIGIN, "https://orbit.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(unknown).await["code"],
+        "github_import_not_found"
+    );
+}
+
 async fn fixture() -> Fixture {
     let database = TestDatabase::new().await.unwrap();
     let identity = IdentityRepository::new((*database).clone());
@@ -2130,6 +2610,7 @@ async fn revoking_a_token_of_the_github_account_keeps_the_account_enabled() {
         description: String::new(),
         kind: "issue",
         state: "open",
+        state_reason: None,
         state_changed: false,
     };
     let task_id = tasks

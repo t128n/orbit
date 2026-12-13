@@ -239,6 +239,19 @@ fn is_marker_line(line: &str) -> bool {
     line.starts_with("<!-- orbit-task:") && line.ends_with("-->")
 }
 
+/// The task the body's hidden marker names, if any.
+#[must_use]
+pub fn marker_task_id(body: &str) -> Option<Id> {
+    body.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("<!-- orbit-task:")?
+            .strip_suffix("-->")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
 fn desired_state(category: &str) -> (&'static str, Option<&'static str>) {
     match category {
         "completed" => ("closed", Some("completed")),
@@ -376,6 +389,11 @@ impl GithubSyncService {
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("created");
+        let automatic = matches!(reason, "created" | "updated");
         let now = TimestampMillis::now();
 
         let Some(task) = load_task(&self.database, workspace_id, task_id)
@@ -386,6 +404,11 @@ impl GithubSyncService {
         };
         if task.deleted {
             return Ok(());
+        }
+        match billing::write_access(&self.database, workspace_id).await {
+            Ok(WorkspaceAccess::ReadOnly) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(database_error("checking workspace access", error)),
         }
         let Some(connection) = load_connection(&self.database, workspace_id, task.project_id)
             .await
@@ -401,6 +424,24 @@ impl GithubSyncService {
                 return Ok(());
             }
             if link.sync_conflict && !force {
+                return Ok(());
+            }
+        } else {
+            // An update never creates an issue; creation is enqueued with the created reason (or
+            // by the explicit manual action).
+            if reason == "updated" {
+                return Ok(());
+            }
+            // Automatic creation respects the project's opt-in, top-level tasks and a task that
+            // already carries a user source URL. The explicit action bypasses these checks.
+            if automatic
+                && (!connection.push_new_tasks
+                    || task.parent_task_id.is_some()
+                    || task
+                        .source_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty()))
+            {
                 return Ok(());
             }
         }
@@ -478,6 +519,7 @@ impl GithubSyncService {
             &local_body,
             &local_hash,
             desired,
+            desired_reason,
             &connection,
             &app,
             now,
@@ -687,6 +729,7 @@ impl GithubSyncService {
         local_body: &str,
         local_hash: &str,
         desired: &str,
+        desired_reason: Option<&str>,
         connection: &Connection,
         app: &AppCredentials,
         now: TimestampMillis,
@@ -701,7 +744,7 @@ impl GithubSyncService {
             Vec::new()
         };
         let body = with_marker(local_body, task_id);
-        let issue = match self
+        let mut issue = match self
             .client
             .create_issue(
                 app,
@@ -740,6 +783,38 @@ impl GithubSyncService {
             )
             .await;
             return Err(JobError::Permanent(message.to_owned()));
+        }
+        // GitHub creates every issue open, so a completed or cancelled task needs a second call.
+        if desired == "closed" {
+            issue = match self
+                .client
+                .update_issue(
+                    app,
+                    connection.installation_id,
+                    &connection.repository,
+                    issue.number,
+                    &task.title,
+                    &body,
+                    desired,
+                    desired_reason,
+                )
+                .await
+            {
+                Ok(issue) => issue,
+                Err(error) => {
+                    self.handle_github_failure(
+                        workspace_id,
+                        task_id,
+                        Some(actor_id),
+                        request_id,
+                        &error,
+                        last_attempt,
+                        now,
+                    )
+                    .await;
+                    return Err(github_error(&error));
+                }
+            };
         }
 
         let mut tx = self
@@ -1080,8 +1155,13 @@ impl GithubSyncService {
             .map_err(|error| database_error("choosing the GitHub sync actor", error))?;
         let description = strip_marker(&issue.body());
         let state = issue_state(&issue);
+        let state_reason = match issue.state_reason.as_deref() {
+            Some("not_planned") => Some("not_planned"),
+            Some("completed") => Some("completed"),
+            _ => None,
+        };
         let synced = TaskRepository::new(self.database.clone())
-            .sync_github_work_item(
+            .pull_github_work_item(
                 workspace_id,
                 actor_id,
                 GithubWorkItem {
@@ -1092,6 +1172,7 @@ impl GithubSyncService {
                     description: description.clone(),
                     kind: "issue",
                     state,
+                    state_reason,
                     state_changed: true,
                 },
                 &request_id,
@@ -1413,6 +1494,11 @@ impl GithubSyncService {
             .await?;
         }
         let description = strip_marker(&issue.body());
+        let state_reason = match issue.state_reason.as_deref() {
+            Some("not_planned") => Some("not_planned"),
+            Some("completed") => Some("completed"),
+            _ => None,
+        };
         TaskRepository::new(self.database.clone())
             .sync_github_work_item(
                 workspace_id,
@@ -1425,6 +1511,7 @@ impl GithubSyncService {
                     description,
                     kind: "issue",
                     state: issue_state(issue),
+                    state_reason,
                     state_changed: issue.state == "closed",
                 },
                 request_id,
@@ -1523,6 +1610,8 @@ struct TaskForPush {
     description: String,
     category: String,
     deleted: bool,
+    parent_task_id: Option<Id>,
+    source_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1531,6 +1620,7 @@ struct Connection {
     repository: String,
     label: String,
     import_all_issues: bool,
+    push_new_tasks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1549,7 +1639,8 @@ async fn load_task(
     task_id: Id,
 ) -> Result<Option<TaskForPush>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT t.project_id, t.title, t.description, t.deleted_at, s.category \
+        "SELECT t.project_id, t.title, t.description, t.deleted_at, t.parent_task_id, \
+         t.source_url, s.category \
          FROM tasks t JOIN task_statuses s ON s.id = t.status_id AND s.workspace_id = t.workspace_id \
          WHERE t.id = $1 AND t.workspace_id = $2",
     )
@@ -1566,6 +1657,12 @@ async fn load_task(
         description: row.get("description"),
         category: row.get("category"),
         deleted: row.get::<Option<i64>, _>("deleted_at").is_some(),
+        parent_task_id: row
+            .get::<Option<String>, _>("parent_task_id")
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(|_| sqlx::Error::Protocol("invalid parent_task_id".to_owned()))?,
+        source_url: row.get("source_url"),
     }))
 }
 
@@ -1575,7 +1672,7 @@ async fn load_connection(
     project_id: Id,
 ) -> Result<Option<Connection>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT installation_id, repository, label, import_all_issues \
+        "SELECT installation_id, repository, label, import_all_issues, push_new_tasks \
          FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2",
     )
     .bind(workspace_id.to_string())
@@ -1587,6 +1684,7 @@ async fn load_connection(
         repository: row.get("repository"),
         label: row.get("label"),
         import_all_issues: row.get::<Flag, _>("import_all_issues").0,
+        push_new_tasks: row.get::<Flag, _>("push_new_tasks").0,
     }))
 }
 

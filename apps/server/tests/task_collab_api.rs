@@ -189,12 +189,13 @@ async fn two_sockets_same_user_merge() {
 }
 
 #[tokio::test]
-async fn github_linked_task_is_read_only() {
+async fn github_issue_task_is_editable_and_pull_request_task_is_read_only() {
     let root = TempDir::new().unwrap();
     let server = Server::start(&root, fast_config()).await;
     let users = setup(&server).await;
-    let task = create_task(&server, &users, "Start").await;
-    let id = task["id"].as_str().unwrap();
+
+    let issue_task = create_task(&server, &users, "Start").await;
+    let issue_id = issue_task["id"].as_str().unwrap();
     sqlx::query(
         "INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id) \
          VALUES ($1, $2, $3, $4)",
@@ -202,17 +203,36 @@ async fn github_linked_task_is_read_only() {
     .bind(&users.workspace)
     .bind("owner/repo")
     .bind(7)
-    .bind(id)
+    .bind(issue_id)
     .execute(server.database.pool())
     .await
     .unwrap();
+    let mut issue_client = open(&server, &users, &users.owner, issue_id).await;
+    issue_client.type_text(0, "Edit ").await;
+    wait_description(&server, &users, issue_id, "Edit Start\n").await;
 
-    let mut client = open(&server, &users, &users.owner, id).await;
-    client.type_text(0, "Edit ").await;
+    let pull_task = create_task(&server, &users, "Start").await;
+    let pull_id = pull_task["id"].as_str().unwrap();
+    sqlx::query(
+        "INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id, kind, pull_state) \
+         VALUES ($1, $2, $3, $4, 'pull_request', 'open')",
+    )
+    .bind(&users.workspace)
+    .bind("owner/repo")
+    .bind(8)
+    .bind(pull_id)
+    .execute(server.database.pool())
+    .await
+    .unwrap();
+    let mut pull_client = open(&server, &users, &users.owner, pull_id).await;
+    pull_client.type_text(0, "Edit ").await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let other = open(&server, &users, &users.member, id).await;
+    let other = open(&server, &users, &users.member, pull_id).await;
     assert_eq!(other.text(), "Start");
-    assert_eq!(get_task(&server, &users, id).await["description"], "Start");
+    assert_eq!(
+        get_task(&server, &users, pull_id).await["description"],
+        "Start"
+    );
     server.stop().await;
 }
 
@@ -349,6 +369,7 @@ async fn github_sync_replaces_doc() {
         description: description.to_owned(),
         kind: "issue",
         state: "open",
+        state_reason: None,
         state_changed: false,
     };
     let id = tasks

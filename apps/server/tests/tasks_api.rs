@@ -9,7 +9,8 @@ use orbit_server::repositories::task_filter::{
     FilterGroup, ShowCompleted, SubIssuesDisplay, parse_filter, preset_filter,
 };
 use orbit_server::repositories::tasks::{
-    CreateTask, GithubWorkItem, SortOrder, TaskError, TaskFilter, TaskRepository, TaskSort,
+    CreateTask, GithubWorkItem, SortOrder, TaskChanges, TaskError, TaskFilter, TaskRepository,
+    TaskSort, TaskUpdate,
 };
 use orbit_server::repositories::workspaces::WorkspaceRepository;
 use orbit_server::task_routes::{TaskState, task_router};
@@ -1047,7 +1048,418 @@ async fn removing_a_membership_removes_its_task_assignments() {
 }
 
 #[tokio::test]
-async fn github_issue_task_text_is_read_only_but_other_fields_can_change() {
+async fn explicit_github_push_enqueues_one_job_and_rejects_unlinked_cases() {
+    let fixture = Fixture::new().await;
+    let task = fixture.create_task("Push me").await;
+    let task_id = task["id"].as_str().unwrap();
+    let push_path = format!(
+        "/api/v1/workspaces/{}/tasks/{task_id}/github",
+        fixture.workspace_id
+    );
+
+    let not_connected = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &push_path,
+            &fixture.owner_cookie,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(not_connected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(not_connected).await["code"],
+        "github_not_connected"
+    );
+
+    sqlx::query("INSERT INTO github_apps (workspace_id, app_id, slug, private_key_encrypted, webhook_secret_encrypted, created_at) VALUES ($1, 9001, 'orbit-test', $2, $2, $3)")
+        .bind(&fixture.workspace_id)
+        .bind(Vec::<u8>::new())
+        .bind(TimestampMillis::now().as_millis())
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_installations (installation_id, workspace_id, account_login) VALUES (42, $1, 'acme')")
+        .bind(&fixture.workspace_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_project_connections (workspace_id, project_id, installation_id, repository, label) VALUES ($1, $2, 42, 'acme/repo', 'Orbit')")
+        .bind(&fixture.workspace_id)
+        .bind(&fixture.project_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+
+    let pushed = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &push_path,
+            &fixture.owner_cookie,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pushed.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(pushed).await["queued"], true);
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM jobs WHERE kind = 'github.issue.push' AND workspace_id = $1",
+    )
+    .bind(&fixture.workspace_id)
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["reason"], "manual");
+    assert_eq!(payload["force"], false);
+    assert_eq!(payload["task_id"], task_id);
+
+    sqlx::query("INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id, kind) VALUES ($1, 'acme/repo', 9, $2, 'issue')")
+        .bind(&fixture.workspace_id)
+        .bind(task_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let already_linked = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &push_path,
+            &fixture.owner_cookie,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(already_linked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(already_linked).await["code"],
+        "github_already_linked"
+    );
+
+    let pull_task = fixture.create_task("Pull task").await;
+    let pull_id = pull_task["id"].as_str().unwrap();
+    sqlx::query("INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id, kind, pull_state) VALUES ($1, 'acme/repo', 10, $2, 'pull_request', 'open')")
+        .bind(&fixture.workspace_id)
+        .bind(pull_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let pr_linked = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!(
+                "/api/v1/workspaces/{}/tasks/{pull_id}/github",
+                fixture.workspace_id
+            ),
+            &fixture.owner_cookie,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pr_linked.status(), StatusCode::CONFLICT);
+    assert_eq!(response_json(pr_linked).await["code"], "github_pr_linked");
+
+    let trashed = fixture.create_task("Trashed task").await;
+    let trashed_id = trashed["id"].as_str().unwrap();
+    sqlx::query("UPDATE tasks SET deleted_at = 1 WHERE id = $1")
+        .bind(trashed_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let refused = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!(
+                "/api/v1/workspaces/{}/tasks/{trashed_id}/github",
+                fixture.workspace_id
+            ),
+            &fixture.owner_cookie,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(response_json(refused).await["code"], "github_task_trashed");
+}
+
+#[tokio::test]
+async fn github_conflict_resolution_enqueues_a_forced_push_or_a_pull() {
+    let fixture = Fixture::new().await;
+    let task = fixture.create_task("Conflicted task").await;
+    let task_id = task["id"].as_str().unwrap();
+    sqlx::query("INSERT INTO github_apps (workspace_id, app_id, slug, private_key_encrypted, webhook_secret_encrypted, created_at) VALUES ($1, 9002, 'orbit-test', $2, $2, $3)")
+        .bind(&fixture.workspace_id)
+        .bind(Vec::<u8>::new())
+        .bind(TimestampMillis::now().as_millis())
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_installations (installation_id, workspace_id, account_login) VALUES (43, $1, 'acme')")
+        .bind(&fixture.workspace_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_project_connections (workspace_id, project_id, installation_id, repository, label) VALUES ($1, $2, 43, 'acme/repo', 'Orbit')")
+        .bind(&fixture.workspace_id)
+        .bind(&fixture.project_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id, kind) VALUES ($1, 'acme/repo', 11, $2, 'issue')")
+        .bind(&fixture.workspace_id)
+        .bind(task_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let path = format!(
+        "/api/v1/workspaces/{}/tasks/{task_id}/github/resolve",
+        fixture.workspace_id
+    );
+    let no_conflict = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &path,
+            &fixture.owner_cookie,
+            json!({"resolution":"orbit"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(no_conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(no_conflict).await["code"],
+        "github_no_conflict"
+    );
+
+    sqlx::query("UPDATE github_issue_links SET sync_conflict = 1 WHERE task_id = $1")
+        .bind(task_id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let keep_orbit = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &path,
+            &fixture.owner_cookie,
+            json!({"resolution":"orbit"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(keep_orbit.status(), StatusCode::ACCEPTED);
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM jobs WHERE kind = 'github.issue.push' AND workspace_id = $1",
+    )
+    .bind(&fixture.workspace_id)
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["reason"], "resolve");
+    assert_eq!(payload["force"], true);
+
+    let use_github = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &path,
+            &fixture.owner_cookie,
+            json!({"resolution":"github"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(use_github.status(), StatusCode::ACCEPTED);
+    let pulls: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'github.issue.pull' AND workspace_id = $1",
+    )
+    .bind(&fixture.workspace_id)
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(pulls, 1);
+
+    let invalid = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &path,
+            &fixture.owner_cookie,
+            json!({"resolution":"neither"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn github_inbound_sync_applies_remote_changes_and_records_conflicts() {
+    let fixture = Fixture::new().await;
+    let task = fixture.create_task("Local task").await;
+    let task_id: Id = task["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id) VALUES ($1, 'acme/repo', 21, $2)")
+        .bind(&fixture.workspace_id)
+        .bind(task_id.to_string())
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let repository = TaskRepository::new((*fixture.database).clone());
+    let item = |title: &str, description: &str| GithubWorkItem {
+        repository: "acme/repo".to_owned(),
+        number: 21,
+        project_id: fixture.project_id.parse().unwrap(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        kind: "issue",
+        state: "open",
+        state_reason: None,
+        state_changed: true,
+    };
+
+    repository
+        .sync_github_work_item(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            item("Remote one", "Body one"),
+            "sync-one",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let current = repository
+        .get_task(
+            fixture.workspace_id.parse().unwrap(),
+            task_id,
+            fixture.owner_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.title, "Remote one");
+    let (synced, conflict): (Option<String>, i64) = sqlx::query_as(
+        "SELECT synced_content_hash, sync_conflict FROM github_issue_links WHERE task_id = $1",
+    )
+    .bind(task_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert!(synced.is_some());
+    assert_eq!(conflict, 0);
+
+    repository
+        .sync_github_work_item(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            item("Remote two", "Body two"),
+            "sync-two",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let current = repository
+        .get_task(
+            fixture.workspace_id.parse().unwrap(),
+            task_id,
+            fixture.owner_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.title, "Remote two");
+    assert_eq!(current.description, "Body two");
+
+    repository
+        .update_task(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            &TaskUpdate {
+                id: task_id,
+                expected_version: current.version,
+                changes: TaskChanges {
+                    title: Some("Local edit".to_owned()),
+                    ..TaskChanges::default()
+                },
+            },
+            "local-edit",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+
+    repository
+        .sync_github_work_item(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            item("Remote three", "Body three"),
+            "sync-three",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let current = repository
+        .get_task(
+            fixture.workspace_id.parse().unwrap(),
+            task_id,
+            fixture.owner_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.title, "Local edit");
+    assert_eq!(current.description, "Body two");
+    let (conflict, remote, error): (i64, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT sync_conflict, remote_content_hash, sync_error FROM github_issue_links WHERE task_id = $1",
+    )
+    .bind(task_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(conflict, 1);
+    assert!(remote.is_some());
+    assert!(error.is_some());
+
+    repository
+        .pull_github_work_item(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            item("Remote four", "Body four"),
+            "sync-force",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let current = repository
+        .get_task(
+            fixture.workspace_id.parse().unwrap(),
+            task_id,
+            fixture.owner_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.title, "Remote four");
+    assert_eq!(current.description, "Body four");
+    let (conflict, remote): (i64, Option<String>) = sqlx::query_as(
+        "SELECT sync_conflict, remote_content_hash FROM github_issue_links WHERE task_id = $1",
+    )
+    .bind(task_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(conflict, 0);
+    assert!(remote.is_none());
+}
+
+#[tokio::test]
+async fn github_issue_task_text_is_editable_and_pull_request_text_is_not() {
     let fixture = Fixture::new().await;
     let github_task = fixture.create_task("GitHub title").await;
     let ordinary_task = fixture.create_task("Orbit title").await;
@@ -1061,30 +1473,47 @@ async fn github_issue_task_text_is_read_only_but_other_fields_can_change() {
         .await
         .unwrap();
 
-    for body in [
-        json!({"expected_version":0,"title":"Orbit edit"}),
-        json!({"expected_version":0,"description":"Orbit edit"}),
-    ] {
-        let response = fixture
-            .app
-            .clone()
-            .oneshot(json_request(
-                "PATCH",
-                &format!(
-                    "/api/v1/workspaces/{}/tasks/{github_id}",
-                    fixture.workspace_id
-                ),
-                &fixture.owner_cookie,
-                body,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            response_json(response).await["code"],
-            "github_content_read_only"
-        );
-    }
+    let renamed = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "PATCH",
+            &format!(
+                "/api/v1/workspaces/{}/tasks/{github_id}",
+                fixture.workspace_id
+            ),
+            &fixture.owner_cookie,
+            json!({"expected_version":0,"title":"Orbit edit"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), StatusCode::OK);
+    assert_eq!(response_json(renamed).await["title"], "Orbit edit");
+    let described = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "PATCH",
+            &format!(
+                "/api/v1/workspaces/{}/tasks/{github_id}",
+                fixture.workspace_id
+            ),
+            &fixture.owner_cookie,
+            json!({"expected_version":1,"description":"Orbit description"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(described.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(described).await["description"],
+        "Orbit description"
+    );
+    let description: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
+        .bind(github_id)
+        .fetch_one(fixture.database.pool())
+        .await
+        .unwrap();
+    assert_eq!(description, "Orbit description");
 
     let bulk = fixture
         .app
@@ -1095,72 +1524,48 @@ async fn github_issue_task_text_is_read_only_but_other_fields_can_change() {
             &fixture.owner_cookie,
             json!({"updates":[
                 {"id":ordinary_task["id"],"expected_version":0,"priority":"high"},
-                {"id":github_id,"expected_version":0,"title":"Orbit edit"}
+                {"id":github_id,"expected_version":2,"title":"Bulk edit"}
             ]}),
         ))
         .await
         .unwrap();
-    assert_eq!(bulk.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        response_json(bulk).await["code"],
-        "github_content_read_only"
-    );
-
+    assert_eq!(bulk.status(), StatusCode::OK);
+    let bulk = response_json(bulk).await;
+    assert_eq!(bulk["items"][1]["title"], "Bulk edit");
     let ordinary_priority: String = sqlx::query_scalar("SELECT priority FROM tasks WHERE id = $1")
         .bind(ordinary_task["id"].as_str().unwrap())
         .fetch_one(fixture.database.pool())
         .await
         .unwrap();
-    assert_eq!(ordinary_priority, "none", "bulk update must roll back");
+    assert_eq!(ordinary_priority, "high");
 
-    let changed = fixture
-        .app
-        .clone()
-        .oneshot(json_request(
-            "PATCH",
-            &format!(
-                "/api/v1/workspaces/{}/tasks/{github_id}",
-                fixture.workspace_id
-            ),
-            &fixture.owner_cookie,
-            json!({"expected_version":0,"priority":"high"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(changed.status(), StatusCode::OK);
-    let changed = response_json(changed).await;
-    assert_eq!(changed["priority"], "high");
-    assert_eq!(changed["title"], "GitHub title");
-
-    sqlx::query("INSERT INTO github_pull_links (workspace_id, repository, pull_number, task_id, title, url, state, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+    let pull_task = fixture.create_task("Pull title").await;
+    let pull_id = pull_task["id"].as_str().unwrap();
+    sqlx::query("INSERT INTO github_issue_links (workspace_id, repository, issue_number, task_id, kind, pull_state) VALUES ($1, 'owner/repo', 8, $2, 'pull_request', 'open')")
         .bind(&fixture.workspace_id)
-        .bind("owner/repo")
-        .bind(8)
-        .bind(ordinary_task["id"].as_str().unwrap())
-        .bind("Pull request")
-        .bind("https://github.com/owner/repo/pull/8")
-        .bind("open")
-        .bind(TimestampMillis::now().as_millis())
+        .bind(pull_id)
         .execute(fixture.database.pool())
         .await
         .unwrap();
-
-    let ordinary = fixture
+    let refused = fixture
         .app
         .clone()
         .oneshot(json_request(
             "PATCH",
             &format!(
-                "/api/v1/workspaces/{}/tasks/{}",
-                fixture.workspace_id,
-                ordinary_task["id"].as_str().unwrap()
+                "/api/v1/workspaces/{}/tasks/{pull_id}",
+                fixture.workspace_id
             ),
             &fixture.owner_cookie,
             json!({"expected_version":0,"title":"Orbit edit"}),
         ))
         .await
         .unwrap();
-    assert_eq!(ordinary.status(), StatusCode::OK);
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(refused).await["code"],
+        "github_content_read_only"
+    );
 }
 
 #[tokio::test]
@@ -3199,6 +3604,7 @@ async fn github_state_changes_move_duplicates_out_and_drop_the_relation() {
                 description: String::new(),
                 kind: "issue",
                 state: "closed",
+                state_reason: None,
                 state_changed: true,
             },
             "github-test",
@@ -6352,6 +6758,7 @@ async fn sync_github_issue(fixture: &Fixture, number: i64, title: &str, state: &
                 description: String::new(),
                 kind: "issue",
                 state,
+                state_reason: None,
                 state_changed: true,
             },
             "github-test",

@@ -129,6 +129,14 @@ pub fn integration_router(state: IntegrationState) -> Router {
             get(github_workspace_settings),
         )
         .route(
+            "/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import",
+            get(github_import_status).post(start_github_import),
+        )
+        .route(
+            "/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import/{import_id}/cancel",
+            post(cancel_github_import),
+        )
+        .route(
             "/api/v1/workspaces/{workspace_id}/github/manifest",
             post(start_github_manifest),
         )
@@ -147,6 +155,8 @@ pub struct GithubProjectSettings {
     install_url: Option<String>,
     repository: Option<String>,
     label: Option<String>,
+    import_all_issues: bool,
+    push_new_tasks: bool,
     repositories: Vec<GithubRepositoryOption>,
     can_manage: bool,
     key_configured: bool,
@@ -167,6 +177,28 @@ pub struct GithubManifestStart {
     manifest: Value,
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct GithubIssueImport {
+    id: String,
+    status: String,
+    include_closed: bool,
+    total: i64,
+    done: i64,
+    created: i64,
+    skipped: i64,
+    failed: i64,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubImportBody {
+    #[serde(default)]
+    include_closed: bool,
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GithubManifestBody {
@@ -178,7 +210,13 @@ pub struct GithubManifestBody {
 pub struct GithubProjectConnectionBody {
     installation_id: i64,
     repository: String,
-    label: String,
+    /// Required in labelled mode and ignored (it may be empty) in all-issues mode.
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    import_all_issues: bool,
+    #[serde(default)]
+    push_new_tasks: bool,
 }
 
 #[derive(Deserialize)]
@@ -274,7 +312,7 @@ async fn github_project_access(
     workspace: &str,
     project: &str,
     request_id: Option<&RequestId>,
-) -> Result<(Id, Id, bool), ApiError> {
+) -> Result<(Id, Id, Id, bool), ApiError> {
     let user_id = github_session_user(state, headers, request_id).await?;
     let workspace_id: Id = workspace.parse().map_err(|_| {
         ApiError::new(
@@ -318,6 +356,7 @@ async fn github_project_access(
     Ok((
         workspace_id,
         project_id,
+        user_id,
         actor.can(Permission::IntegrationsManage),
     ))
 }
@@ -376,7 +415,7 @@ pub(crate) async fn github_project_settings(
     request_id: Option<Extension<RequestId>>,
 ) -> Result<Json<GithubProjectSettings>, ApiError> {
     let request_id = request_id.as_ref().map(|Extension(id)| id);
-    let (_, _, can_manage) =
+    let (_, _, _, can_manage) =
         github_project_access(&state, &headers, &workspace, &project, request_id).await?;
     let app: Option<String> =
         sqlx::query_scalar("SELECT slug FROM github_apps WHERE workspace_id = $1")
@@ -384,7 +423,7 @@ pub(crate) async fn github_project_settings(
             .fetch_optional(state.tasks.database().pool())
             .await
             .map_err(|_| ApiError::internal(request_id))?;
-    let connection = sqlx::query("SELECT repository, label FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2")
+    let connection = sqlx::query("SELECT repository, label, import_all_issues, push_new_tasks FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2")
         .bind(&workspace).bind(&project).fetch_optional(state.tasks.database().pool()).await.map_err(|_| ApiError::internal(request_id))?;
     Ok(Json(GithubProjectSettings {
         install_url: app
@@ -393,6 +432,12 @@ pub(crate) async fn github_project_settings(
         app_slug: app,
         repository: connection.as_ref().map(|row| row.get("repository")),
         label: connection.as_ref().map(|row| row.get("label")),
+        import_all_issues: connection
+            .as_ref()
+            .is_some_and(|row| row.get::<Flag, _>("import_all_issues").0),
+        push_new_tasks: connection
+            .as_ref()
+            .is_some_and(|row| row.get::<Flag, _>("push_new_tasks").0),
         repositories: github_repositories(&state, &workspace, request_id).await?,
         can_manage,
         key_configured: state
@@ -427,16 +472,18 @@ pub(crate) async fn save_github_project_connection(
     ApiJson(body): ApiJson<GithubProjectConnectionBody>,
 ) -> Result<Json<GithubProjectSettings>, ApiError> {
     let id = request_id.as_ref().map(|Extension(id)| id);
-    let (_, _, can_manage) =
+    let (_, _, _, can_manage) =
         github_project_access(&state, &headers, &workspace, &project, id).await?;
     require_github_manager(can_manage, id)?;
-    let label = body.label.trim();
-    if !valid_repository(&body.repository) || label.is_empty() || label.chars().count() > 50 {
+    let label = body.label.as_deref().unwrap_or("").trim().to_owned();
+    if !valid_repository(&body.repository)
+        || (!body.import_all_issues && (label.is_empty() || label.chars().count() > 50))
+    {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_github_connection",
             "Invalid GitHub connection",
-            "Enter an installed repository and a label of at most 50 characters.",
+            "Enter an installed repository and, in labelled mode, a label of at most 50 characters.",
             id,
         ));
     }
@@ -457,21 +504,60 @@ pub(crate) async fn save_github_project_connection(
         .immediate_transaction()
         .await
         .map_err(|_| ApiError::internal(id))?;
-    let changed = sqlx::query("INSERT INTO github_project_connections (workspace_id, project_id, installation_id, repository, label) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(project_id) DO UPDATE SET installation_id = excluded.installation_id, repository = excluded.repository, label = excluded.label WHERE github_project_connections.installation_id != excluded.installation_id OR github_project_connections.repository != excluded.repository OR github_project_connections.label != excluded.label")
-        .bind(&workspace).bind(&project).bind(body.installation_id).bind(&body.repository).bind(label).execute(&mut *tx).await;
+    let others = sqlx::query(
+        "SELECT project_id, import_all_issues FROM github_project_connections \
+         WHERE workspace_id = $1 AND repository = $2 AND project_id != $3",
+    )
+    .bind(&workspace)
+    .bind(&body.repository)
+    .bind(&project)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    let has_all_issues = others
+        .iter()
+        .any(|row| row.get::<Flag, _>("import_all_issues").0);
+    if (body.import_all_issues && !others.is_empty()) || (!body.import_all_issues && has_all_issues)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_connection_mode_conflict",
+            "GitHub connection mode conflict",
+            "Another project already connects this repository. Disconnect it before you change the mode.",
+            id,
+        ));
+    }
+    let changed = sqlx::query("INSERT INTO github_project_connections (workspace_id, project_id, installation_id, repository, label, import_all_issues, push_new_tasks, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT(project_id) DO UPDATE SET installation_id = excluded.installation_id, repository = excluded.repository, label = excluded.label, import_all_issues = excluded.import_all_issues, push_new_tasks = excluded.push_new_tasks WHERE github_project_connections.installation_id != excluded.installation_id OR github_project_connections.repository != excluded.repository OR github_project_connections.label != excluded.label OR github_project_connections.import_all_issues != excluded.import_all_issues OR github_project_connections.push_new_tasks != excluded.push_new_tasks")
+        .bind(&workspace)
+        .bind(&project)
+        .bind(body.installation_id)
+        .bind(&body.repository)
+        .bind(&label)
+        .bind(i64::from(body.import_all_issues))
+        .bind(i64::from(body.push_new_tasks))
+        .bind(TimestampMillis::now().as_millis())
+        .execute(&mut *tx)
+        .await;
     match changed {
         Ok(result) if result.rows_affected() > 0 => {
             record_github_change(&mut tx, &workspace, "github.connection.updated", id).await?;
         }
         Ok(_) => {}
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "github_label_conflict",
-                "GitHub label conflict",
-                "Another project already uses this repository and label.",
-                id,
-            ));
+            let (code, title, detail) = if body.import_all_issues {
+                (
+                    "github_connection_mode_conflict",
+                    "GitHub connection mode conflict",
+                    "This repository already has an all-issues connection. Disconnect the other project first.",
+                )
+            } else {
+                (
+                    "github_label_conflict",
+                    "GitHub label conflict",
+                    "Another project already uses this repository and label.",
+                )
+            };
+            return Err(ApiError::new(StatusCode::CONFLICT, code, title, detail, id));
         }
         Err(_) => return Err(ApiError::internal(id)),
     }
@@ -493,7 +579,7 @@ pub(crate) async fn delete_github_project_connection(
     request_id: Option<Extension<RequestId>>,
 ) -> Result<StatusCode, ApiError> {
     let id = request_id.as_ref().map(|Extension(id)| id);
-    let (_, _, can_manage) =
+    let (_, _, _, can_manage) =
         github_project_access(&state, &headers, &workspace, &project, id).await?;
     require_github_manager(can_manage, id)?;
     let mut tx = state
@@ -515,6 +601,226 @@ pub(crate) async fn delete_github_project_connection(
     }
     tx.commit().await.map_err(|_| ApiError::internal(id))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn github_import_record(row: &sqlx::any::AnyRow) -> GithubIssueImport {
+    GithubIssueImport {
+        id: row.get("id"),
+        status: row.get("status"),
+        include_closed: row.get::<Flag, _>("include_closed").0,
+        total: row.get("total"),
+        done: row.get("done"),
+        created: row.get("created"),
+        skipped: row.get("skipped"),
+        failed: row.get("failed"),
+        error: row.get("error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import", params(("workspace_id" = String, Path), ("project_id" = String, Path)), request_body = GithubImportBody, responses((status = 202, body = GithubIssueImport)))]
+pub(crate) async fn start_github_import(
+    State(state): State<IntegrationState>,
+    Path((workspace, project)): Path<(String, String)>,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+    ApiJson(body): ApiJson<GithubImportBody>,
+) -> Result<(StatusCode, Json<GithubIssueImport>), ApiError> {
+    let id = request_id.as_ref().map(|Extension(id)| id);
+    let (workspace_id, project_id, user_id, can_manage) =
+        github_project_access(&state, &headers, &workspace, &project, id).await?;
+    require_github_manager(can_manage, id)?;
+    let repository: Option<String> = sqlx::query_scalar(
+        "SELECT repository FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2",
+    )
+    .bind(&workspace)
+    .bind(&project)
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    let Some(repository) = repository else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_not_connected",
+            "GitHub is not connected",
+            "Connect this project to a GitHub repository first.",
+            id,
+        ));
+    };
+    if read_only(&state, workspace_id, id).await? {
+        return Err(ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "workspace_read_only",
+            "Workspace is read-only",
+            READ_ONLY_DETAIL,
+            id,
+        ));
+    }
+    let Flag(running) = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM github_issue_imports WHERE project_id = $1 \
+         AND status IN ('queued', 'running'))",
+    )
+    .bind(&project)
+    .fetch_one(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    if running {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "github_import_running",
+            "Import already running",
+            "This project is already importing GitHub issues.",
+            id,
+        ));
+    }
+    let now = TimestampMillis::now();
+    let import_id = Id::new_v7();
+    let mut tx = state
+        .tasks
+        .database()
+        .immediate_transaction()
+        .await
+        .map_err(|_| ApiError::internal(id))?;
+    sqlx::query(
+        "INSERT INTO github_issue_imports (id, workspace_id, project_id, repository, requested_by, \
+         status, include_closed, total, done, created, skipped, failed, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, 0, 0, 0, 0, 0, $7, $7)",
+    )
+    .bind(import_id.to_string())
+    .bind(&workspace)
+    .bind(&project)
+    .bind(&repository)
+    .bind(user_id.to_string())
+    .bind(i64::from(body.include_closed))
+    .bind(now.as_millis())
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    crate::github::sync::enqueue_import(&mut tx, workspace_id, import_id, now)
+        .await
+        .map_err(|_| ApiError::internal(id))?;
+    audit::record(
+        &mut tx,
+        workspace_id,
+        Some(user_id),
+        "github.issue.import.queued",
+        AuditOutcome::Success,
+        "github_import",
+        Some(import_id),
+        id.map_or("github-import", RequestId::as_str),
+        serde_json::json!({
+            "repository": repository,
+            "project_id": project_id.to_string(),
+            "include_closed": body.include_closed,
+        }),
+        now,
+    )
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    tx.commit().await.map_err(|_| ApiError::internal(id))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(GithubIssueImport {
+            id: import_id.to_string(),
+            status: "queued".to_owned(),
+            include_closed: body.include_closed,
+            total: 0,
+            done: 0,
+            created: 0,
+            skipped: 0,
+            failed: 0,
+            error: None,
+            created_at: now.as_millis(),
+            updated_at: now.as_millis(),
+        }),
+    ))
+}
+
+#[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import", params(("workspace_id" = String, Path), ("project_id" = String, Path)), responses((status = 200, body = GithubIssueImport)))]
+pub(crate) async fn github_import_status(
+    State(state): State<IntegrationState>,
+    Path((workspace, project)): Path<(String, String)>,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+) -> Result<Json<GithubIssueImport>, ApiError> {
+    let id = request_id.as_ref().map(|Extension(id)| id);
+    let (_, _, _, can_manage) =
+        github_project_access(&state, &headers, &workspace, &project, id).await?;
+    require_github_manager(can_manage, id)?;
+    let row = sqlx::query(
+        "SELECT * FROM github_issue_imports WHERE workspace_id = $1 AND project_id = $2 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&workspace)
+    .bind(&project)
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(id))?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "github_import_not_found",
+            "Import not found",
+            "This project has no GitHub issue import.",
+            id,
+        )
+    })?;
+    Ok(Json(github_import_record(&row)))
+}
+
+#[utoipa::path(post, path = "/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import/{import_id}/cancel", params(("workspace_id" = String, Path), ("project_id" = String, Path), ("import_id" = String, Path)), responses((status = 202, body = GithubIssueImport)))]
+pub(crate) async fn cancel_github_import(
+    State(state): State<IntegrationState>,
+    Path((workspace, project, import)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    request_id: Option<Extension<RequestId>>,
+) -> Result<(StatusCode, Json<GithubIssueImport>), ApiError> {
+    let id = request_id.as_ref().map(|Extension(id)| id);
+    let (_, _, _, can_manage) =
+        github_project_access(&state, &headers, &workspace, &project, id).await?;
+    require_github_manager(can_manage, id)?;
+    let import_id: Id = import.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "github_import_not_found",
+            "Import not found",
+            "This GitHub issue import does not exist.",
+            id,
+        )
+    })?;
+    let now = TimestampMillis::now();
+    sqlx::query(
+        "UPDATE github_issue_imports SET status = 'cancelled', updated_at = $1 \
+         WHERE id = $2 AND workspace_id = $3 AND project_id = $4 \
+         AND status IN ('queued', 'running')",
+    )
+    .bind(now.as_millis())
+    .bind(import_id.to_string())
+    .bind(&workspace)
+    .bind(&project)
+    .execute(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(id))?;
+    let row = sqlx::query(
+        "SELECT * FROM github_issue_imports WHERE id = $1 AND workspace_id = $2 AND project_id = $3",
+    )
+    .bind(import_id.to_string())
+    .bind(&workspace)
+    .bind(&project)
+    .fetch_optional(state.tasks.database().pool())
+    .await
+    .map_err(|_| ApiError::internal(id))?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "github_import_not_found",
+            "Import not found",
+            "This GitHub issue import does not exist.",
+            id,
+        )
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(github_import_record(&row))))
 }
 
 fn github_registration_origin(
@@ -949,7 +1255,7 @@ async fn github_webhook_from_database(
         .pointer("/installation/id")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let connections = sqlx::query("SELECT project_id, label FROM github_project_connections WHERE workspace_id = $1 AND repository = $2 AND installation_id = $3")
+    let connections = sqlx::query("SELECT project_id, label, import_all_issues FROM github_project_connections WHERE workspace_id = $1 AND repository = $2 AND installation_id = $3")
         .bind(&workspace).bind(repository).bind(installation_id).fetch_all(state.tasks.database().pool()).await.map_err(|_| ApiError::internal(id))?;
     if connections.is_empty() {
         return Ok(StatusCode::ACCEPTED);
@@ -1000,15 +1306,37 @@ async fn github_webhook_from_database(
                 id,
             )
         })?;
-    let selected: Vec<_> = connections
-        .iter()
-        .filter(|row| {
-            labels.iter().any(|label| {
-                label.get("name").and_then(Value::as_str)
-                    == Some(row.get::<String, _>("label").as_str())
+    let selected: Vec<_> = if is_issue {
+        // An all-issues connection claims every issue of the repository. Otherwise, only an
+        // issue carrying the connection label syncs. Pull requests always use the label.
+        let all: Vec<_> = connections
+            .iter()
+            .filter(|row| row.get::<Flag, _>("import_all_issues").0)
+            .collect();
+        if all.is_empty() {
+            connections
+                .iter()
+                .filter(|row| {
+                    labels.iter().any(|label| {
+                        label.get("name").and_then(Value::as_str)
+                            == Some(row.get::<String, _>("label").as_str())
+                    })
+                })
+                .collect()
+        } else {
+            all
+        }
+    } else {
+        connections
+            .iter()
+            .filter(|row| {
+                labels.iter().any(|label| {
+                    label.get("name").and_then(Value::as_str)
+                        == Some(row.get::<String, _>("label").as_str())
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
     let connection = match selected.as_slice() {
         [] => {
             let mut tx = state
@@ -1037,7 +1365,7 @@ async fn github_webhook_from_database(
             ));
         }
     };
-    let project_id: Id = connection
+    let mut project_id: Id = connection
         .get::<String, _>("project_id")
         .parse()
         .map_err(|_| ApiError::internal(id))?;
@@ -1054,11 +1382,8 @@ async fn github_webhook_from_database(
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let description = item
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let raw_description = item.get("body").and_then(Value::as_str).unwrap_or("");
+    let description = crate::github::sync::strip_marker(raw_description);
     if title.is_empty()
         || title.chars().count() > 500
         || description.chars().count() > MAX_DESCRIPTION_CHARS
@@ -1078,6 +1403,77 @@ async fn github_webhook_from_database(
     } else {
         "open"
     };
+    let state_reason = match item.get("state_reason").and_then(Value::as_str) {
+        Some("not_planned") => Some("not_planned"),
+        Some("completed") => Some("completed"),
+        _ => None,
+    };
+    let import_all_issues = connection.get::<Flag, _>("import_all_issues").0;
+    if is_issue {
+        // The outbound create response may not have inserted the link yet. A marker lets the
+        // opened webhook attach the issue to its task instead of creating a duplicate.
+        if let Some(marked_task) = crate::github::sync::marker_task_id(raw_description) {
+            let target = sqlx::query(
+                "SELECT t.project_id FROM tasks t \
+                 JOIN github_project_connections c ON c.project_id = t.project_id \
+                 AND c.workspace_id = t.workspace_id \
+                 WHERE t.id = $1 AND t.workspace_id = $2 AND t.deleted_at IS NULL \
+                 AND c.repository = $3 AND c.installation_id = $4 \
+                 AND NOT EXISTS (SELECT 1 FROM github_issue_links l WHERE l.task_id = t.id) \
+                 LIMIT 1",
+            )
+            .bind(marked_task.to_string())
+            .bind(&workspace)
+            .bind(repository)
+            .bind(installation_id)
+            .fetch_optional(state.tasks.database().pool())
+            .await
+            .map_err(|_| ApiError::internal(id))?;
+            if let Some(target) = target {
+                project_id = target
+                    .get::<String, _>("project_id")
+                    .parse()
+                    .map_err(|_| ApiError::internal(id))?;
+                let mut tx = state
+                    .tasks
+                    .database()
+                    .immediate_transaction()
+                    .await
+                    .map_err(|_| ApiError::internal(id))?;
+                sqlx::query(
+                    "INSERT INTO github_issue_links (workspace_id, repository, issue_number, \
+                     task_id, kind, pull_state, origin) VALUES ($1, $2, $3, $4, 'issue', $5, \
+                     'orbit') ON CONFLICT DO NOTHING",
+                )
+                .bind(&workspace)
+                .bind(repository)
+                .bind(number)
+                .bind(marked_task.to_string())
+                .bind(state_value)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::internal(id))?;
+                tx.commit().await.map_err(|_| ApiError::internal(id))?;
+            }
+        }
+        // Closing an old issue must not create a completed task in all-issues mode. A linked
+        // issue still processes the close normally.
+        if import_all_issues && action == "closed" {
+            let Flag(linked) = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM github_issue_links WHERE workspace_id = $1 \
+                 AND repository = $2 AND issue_number = $3)",
+            )
+            .bind(&workspace)
+            .bind(repository)
+            .bind(number)
+            .fetch_one(state.tasks.database().pool())
+            .await
+            .map_err(|_| ApiError::internal(id))?;
+            if !linked {
+                return Ok(StatusCode::ACCEPTED);
+            }
+        }
+    }
     let synced = state
         .tasks
         .sync_github_work_item(
@@ -1091,6 +1487,7 @@ async fn github_webhook_from_database(
                 description,
                 kind,
                 state: state_value,
+                state_reason,
                 state_changed: matches!(action, "closed" | "reopened"),
             },
             id.map_or("github-webhook", RequestId::as_str),
