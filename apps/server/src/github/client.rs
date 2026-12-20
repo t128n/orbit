@@ -19,6 +19,43 @@ use crate::secret_box::decrypt_secret;
 
 pub const DEFAULT_API_BASE: &str = "https://api.github.com/";
 const API_VERSION: &str = "2022-11-28";
+
+/// The REST API base for a configured GitHub web origin (`ORBIT_GITHUB_URL`). GitHub.com uses
+/// `api.github.com`; GitHub Enterprise Cloud data-residency hosts use `api.<host>`; any other
+/// GitHub Enterprise Server host uses `<origin>/api/v3/`.
+#[must_use]
+pub fn github_api_base(web_origin: &str) -> Option<String> {
+    let mut url = Url::parse(web_origin.trim()).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if !matches!(url.path(), "" | "/") {
+        return None;
+    }
+    url.set_path("/");
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "github.com" {
+        return Some(DEFAULT_API_BASE.to_owned());
+    }
+    if host.ends_with(".ghe.com") {
+        return Some(format!("https://api.{host}/"));
+    }
+    Some(format!("{}/api/v3/", url.origin().ascii_serialization()))
+}
+
+/// Reads the configured GitHub host from the environment, falling back to github.com.
+#[must_use]
+pub fn api_base_from_env() -> String {
+    std::env::var("ORBIT_GITHUB_URL")
+        .ok()
+        .and_then(|value| github_api_base(&value))
+        .unwrap_or_else(|| DEFAULT_API_BASE.to_owned())
+}
 const USER_AGENT_VALUE: &str = "Orbit";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Installation tokens live for one hour; refresh with a margin instead of at expiry.
@@ -621,7 +658,7 @@ fn valid_repository_part(part: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{GithubClient, GithubError, next_link, repository_parts};
+    use super::{GithubClient, GithubError, github_api_base, next_link, repository_parts};
     use reqwest::Url;
 
     #[test]
@@ -660,5 +697,26 @@ mod tests {
         let error = GithubError::RateLimited { retry_after: None };
         assert!(error.is_retryable());
         assert!(!GithubError::Permission.is_retryable());
+    }
+
+    #[test]
+    fn github_api_bases_follow_the_configured_web_origin() {
+        assert_eq!(
+            github_api_base("https://github.com").as_deref(),
+            Some("https://api.github.com/")
+        );
+        assert_eq!(
+            github_api_base("https://acme.ghe.com/").as_deref(),
+            Some("https://api.acme.ghe.com/")
+        );
+        assert_eq!(
+            github_api_base("https://github.example.com").as_deref(),
+            Some("https://github.example.com/api/v3/")
+        );
+        assert!(
+            github_api_base("http://github.example.com").is_none(),
+            "plain HTTP is not a valid GitHub host"
+        );
+        assert!(github_api_base("https://github.com/some/path").is_none());
     }
 }

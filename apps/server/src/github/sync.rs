@@ -16,7 +16,7 @@ use sqlx::{Any, Transaction};
 
 use crate::audit::{self, AuditOutcome};
 use crate::billing::WorkspaceAccess;
-use crate::github::client::{AppCredentials, GithubClient, GithubError};
+use crate::github::client::{AppCredentials, GithubClient, GithubError, api_base_from_env};
 use crate::repositories::billing;
 use crate::repositories::tasks::{GithubWorkItem, TaskError, TaskRepository};
 
@@ -308,9 +308,10 @@ pub struct GithubSyncService {
 impl GithubSyncService {
     #[must_use]
     pub fn new(database: Database, app_key: Option<[u8; 32]>) -> Self {
+        let client = GithubClient::with_base_url(&api_base_from_env()).unwrap_or_default();
         Self {
             database,
-            client: GithubClient::new().with_app_key(app_key),
+            client: client.with_app_key(app_key),
             app_key,
         }
     }
