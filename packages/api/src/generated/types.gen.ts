@@ -1736,10 +1736,32 @@ export type ForwardedRecord = {
     message_id: string;
 };
 
+export type GithubImportBody = {
+    include_closed?: boolean;
+};
+
+export type GithubIssueImport = {
+    created: number;
+    created_at: number;
+    done: number;
+    error?: string | null;
+    failed: number;
+    id: string;
+    include_closed: boolean;
+    skipped: number;
+    status: string;
+    total: number;
+    updated_at: number;
+};
+
 export type GithubLink = {
     kind: string;
+    last_synced_at?: number | null;
+    origin: string;
     source: boolean;
     state: string;
+    sync_conflict: boolean;
+    sync_error?: string | null;
     title: string;
     url: string;
 };
@@ -1754,24 +1776,39 @@ export type GithubManifestStart = {
 };
 
 export type GithubProjectConnectionBody = {
+    import_all_issues?: boolean;
     installation_id: number;
-    label: string;
+    /**
+     * Required in labelled mode and ignored (it may be empty) in all-issues mode.
+     */
+    label?: string | null;
+    push_new_tasks?: boolean;
     repository: string;
 };
 
 export type GithubProjectSettings = {
     app_slug?: string | null;
     can_manage: boolean;
+    import_all_issues: boolean;
     install_url?: string | null;
     key_configured: boolean;
     label?: string | null;
+    push_new_tasks: boolean;
     repositories: Array<GithubRepositoryOption>;
     repository?: string | null;
+};
+
+export type GithubQueued = {
+    queued: boolean;
 };
 
 export type GithubRepositoryOption = {
     installation_id: number;
     repository: string;
+};
+
+export type GithubResolveBody = {
+    resolution: string;
 };
 
 export type GithubWorkspaceSettings = {
@@ -21076,7 +21113,7 @@ export type SaveGithubProjectConnectionErrors = {
      */
     404: TaskProblem;
     /**
-     * contract_mismatch, github_label_conflict
+     * contract_mismatch, github_label_conflict, github_connection_mode_conflict
      */
     409: TaskProblem;
     /**
@@ -21104,6 +21141,188 @@ export type SaveGithubProjectConnectionResponses = {
 };
 
 export type SaveGithubProjectConnectionResponse = SaveGithubProjectConnectionResponses[keyof SaveGithubProjectConnectionResponses];
+
+export type GithubImportStatusData = {
+    body?: never;
+    headers?: {
+        /**
+         * Frontend contract identifier. Unsupported values return contract_mismatch; current value: orbit-api-v1.
+         */
+        'X-Orbit-Contract'?: string;
+    };
+    path: {
+        workspace_id: string;
+        project_id: string;
+    };
+    query?: never;
+    url: '/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import';
+};
+
+export type GithubImportStatusErrors = {
+    /**
+     * invalid_proxy_headers
+     */
+    400: TaskProblem;
+    /**
+     * authentication_required
+     */
+    401: TaskProblem;
+    /**
+     * origin_forbidden, github_manager_required
+     */
+    403: TaskProblem;
+    /**
+     * github_project_not_found, github_import_not_found
+     */
+    404: TaskProblem;
+    /**
+     * contract_mismatch
+     */
+    409: TaskProblem;
+    /**
+     * request_too_large
+     */
+    413: TaskProblem;
+    /**
+     * internal_error
+     */
+    500: TaskProblem;
+    /**
+     * internal_error or another documented stable code
+     */
+    default: TaskProblem;
+};
+
+export type GithubImportStatusError = GithubImportStatusErrors[keyof GithubImportStatusErrors];
+
+export type GithubImportStatusResponses = {
+    200: GithubIssueImport;
+};
+
+export type GithubImportStatusResponse = GithubImportStatusResponses[keyof GithubImportStatusResponses];
+
+export type StartGithubImportData = {
+    body: GithubImportBody;
+    headers?: {
+        /**
+         * Frontend contract identifier. Unsupported values return contract_mismatch; current value: orbit-api-v1.
+         */
+        'X-Orbit-Contract'?: string;
+    };
+    path: {
+        workspace_id: string;
+        project_id: string;
+    };
+    query?: never;
+    url: '/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import';
+};
+
+export type StartGithubImportErrors = {
+    /**
+     * invalid_proxy_headers
+     */
+    400: TaskProblem;
+    /**
+     * authentication_required
+     */
+    401: TaskProblem;
+    /**
+     * workspace_read_only
+     */
+    402: TaskProblem;
+    /**
+     * origin_forbidden, github_manager_required
+     */
+    403: TaskProblem;
+    /**
+     * github_project_not_found
+     */
+    404: TaskProblem;
+    /**
+     * contract_mismatch, github_import_running, github_not_connected
+     */
+    409: TaskProblem;
+    /**
+     * request_too_large
+     */
+    413: TaskProblem;
+    /**
+     * internal_error
+     */
+    500: TaskProblem;
+    /**
+     * internal_error or another documented stable code
+     */
+    default: TaskProblem;
+};
+
+export type StartGithubImportError = StartGithubImportErrors[keyof StartGithubImportErrors];
+
+export type StartGithubImportResponses = {
+    202: GithubIssueImport;
+};
+
+export type StartGithubImportResponse = StartGithubImportResponses[keyof StartGithubImportResponses];
+
+export type CancelGithubImportData = {
+    body?: never;
+    headers?: {
+        /**
+         * Frontend contract identifier. Unsupported values return contract_mismatch; current value: orbit-api-v1.
+         */
+        'X-Orbit-Contract'?: string;
+    };
+    path: {
+        workspace_id: string;
+        project_id: string;
+        import_id: string;
+    };
+    query?: never;
+    url: '/api/v1/workspaces/{workspace_id}/projects/{project_id}/github/import/{import_id}/cancel';
+};
+
+export type CancelGithubImportErrors = {
+    /**
+     * invalid_proxy_headers
+     */
+    400: TaskProblem;
+    /**
+     * authentication_required
+     */
+    401: TaskProblem;
+    /**
+     * origin_forbidden, github_manager_required
+     */
+    403: TaskProblem;
+    /**
+     * github_project_not_found, github_import_not_found
+     */
+    404: TaskProblem;
+    /**
+     * contract_mismatch
+     */
+    409: TaskProblem;
+    /**
+     * request_too_large
+     */
+    413: TaskProblem;
+    /**
+     * internal_error
+     */
+    500: TaskProblem;
+    /**
+     * internal_error or another documented stable code
+     */
+    default: TaskProblem;
+};
+
+export type CancelGithubImportError = CancelGithubImportErrors[keyof CancelGithubImportErrors];
+
+export type CancelGithubImportResponses = {
+    202: GithubIssueImport;
+};
+
+export type CancelGithubImportResponse = CancelGithubImportResponses[keyof CancelGithubImportResponses];
 
 export type ListProjectLabelsData = {
     body?: never;
@@ -23501,6 +23720,69 @@ export type DownloadCommentAttachmentResponses = {
 
 export type DownloadCommentAttachmentResponse = DownloadCommentAttachmentResponses[keyof DownloadCommentAttachmentResponses];
 
+export type PushTaskGithubData = {
+    body?: never;
+    headers?: {
+        /**
+         * Frontend contract identifier. Unsupported values return contract_mismatch; current value: orbit-api-v1.
+         */
+        'X-Orbit-Contract'?: string;
+    };
+    path: {
+        workspace_id: string;
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github';
+};
+
+export type PushTaskGithubErrors = {
+    /**
+     * invalid_proxy_headers
+     */
+    400: TaskProblem;
+    /**
+     * authentication_required
+     */
+    401: TaskProblem;
+    /**
+     * workspace_read_only
+     */
+    402: TaskProblem;
+    /**
+     * origin_forbidden
+     */
+    403: TaskProblem;
+    /**
+     * task_resource_not_found
+     */
+    404: TaskProblem;
+    /**
+     * contract_mismatch, github_task_trashed, github_not_connected, github_already_linked, github_pr_linked
+     */
+    409: TaskProblem;
+    /**
+     * request_too_large
+     */
+    413: TaskProblem;
+    /**
+     * internal_error
+     */
+    500: TaskProblem;
+    /**
+     * internal_error or another documented stable code
+     */
+    default: TaskProblem;
+};
+
+export type PushTaskGithubError = PushTaskGithubErrors[keyof PushTaskGithubErrors];
+
+export type PushTaskGithubResponses = {
+    202: GithubQueued;
+};
+
+export type PushTaskGithubResponse = PushTaskGithubResponses[keyof PushTaskGithubResponses];
+
 export type ListGithubLinksData = {
     body?: never;
     headers?: {
@@ -23527,6 +23809,10 @@ export type ListGithubLinksErrors = {
      */
     401: TaskProblem;
     /**
+     * task_resource_not_found
+     */
+    404: TaskProblem;
+    /**
      * contract_mismatch
      */
     409: TaskProblem;
@@ -23551,6 +23837,73 @@ export type ListGithubLinksResponses = {
 };
 
 export type ListGithubLinksResponse = ListGithubLinksResponses[keyof ListGithubLinksResponses];
+
+export type ResolveTaskGithubData = {
+    body: GithubResolveBody;
+    headers?: {
+        /**
+         * Frontend contract identifier. Unsupported values return contract_mismatch; current value: orbit-api-v1.
+         */
+        'X-Orbit-Contract'?: string;
+    };
+    path: {
+        workspace_id: string;
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/v1/workspaces/{workspace_id}/tasks/{task_id}/github/resolve';
+};
+
+export type ResolveTaskGithubErrors = {
+    /**
+     * invalid_proxy_headers
+     */
+    400: TaskProblem;
+    /**
+     * authentication_required
+     */
+    401: TaskProblem;
+    /**
+     * workspace_read_only
+     */
+    402: TaskProblem;
+    /**
+     * origin_forbidden
+     */
+    403: TaskProblem;
+    /**
+     * task_resource_not_found
+     */
+    404: TaskProblem;
+    /**
+     * contract_mismatch, github_no_conflict, github_not_connected
+     */
+    409: TaskProblem;
+    /**
+     * request_too_large
+     */
+    413: TaskProblem;
+    /**
+     * validation_failed
+     */
+    422: TaskProblem;
+    /**
+     * internal_error
+     */
+    500: TaskProblem;
+    /**
+     * internal_error or another documented stable code
+     */
+    default: TaskProblem;
+};
+
+export type ResolveTaskGithubError = ResolveTaskGithubErrors[keyof ResolveTaskGithubErrors];
+
+export type ResolveTaskGithubResponses = {
+    202: GithubQueued;
+};
+
+export type ResolveTaskGithubResponse = ResolveTaskGithubResponses[keyof ResolveTaskGithubResponses];
 
 export type ListTaskRelationsData = {
     body?: never;

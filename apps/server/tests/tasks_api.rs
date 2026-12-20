@@ -1427,6 +1427,37 @@ async fn github_inbound_sync_applies_remote_changes_and_records_conflicts() {
     assert!(remote.is_some());
     assert!(error.is_some());
 
+    // An unrelated webhook carrying the previously synced content must not silently clear the
+    // unresolved conflict or overwrite the local edit.
+    repository
+        .sync_github_work_item(
+            fixture.workspace_id.parse().unwrap(),
+            fixture.owner_id,
+            item("Remote two", "Body two"),
+            "sync-echo-during-conflict",
+            TimestampMillis::now(),
+        )
+        .await
+        .unwrap();
+    let current = repository
+        .get_task(
+            fixture.workspace_id.parse().unwrap(),
+            task_id,
+            fixture.owner_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.title, "Local edit");
+    let (conflict, remote): (i64, Option<String>) = sqlx::query_as(
+        "SELECT sync_conflict, remote_content_hash FROM github_issue_links WHERE task_id = $1",
+    )
+    .bind(task_id.to_string())
+    .fetch_one(fixture.database.pool())
+    .await
+    .unwrap();
+    assert_eq!(conflict, 1);
+    assert!(remote.is_some());
+
     repository
         .pull_github_work_item(
             fixture.workspace_id.parse().unwrap(),
