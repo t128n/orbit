@@ -475,9 +475,10 @@ pub(crate) async fn save_github_project_connection(
     let (_, _, _, can_manage) =
         github_project_access(&state, &headers, &workspace, &project, id).await?;
     require_github_manager(can_manage, id)?;
-    let label = body.label.as_deref().unwrap_or("").trim().to_owned();
+    let requested_label = body.label.as_deref().unwrap_or("").trim().to_owned();
     if !valid_repository(&body.repository)
-        || (!body.import_all_issues && (label.is_empty() || label.chars().count() > 50))
+        || (!body.import_all_issues
+            && (requested_label.is_empty() || requested_label.chars().count() > 50))
     {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -487,6 +488,11 @@ pub(crate) async fn save_github_project_connection(
             id,
         ));
     }
+    let label = if body.import_all_issues {
+        String::new()
+    } else {
+        requested_label
+    };
     let Flag(installed) = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM github_installation_repositories JOIN github_installations ON github_installations.installation_id = github_installation_repositories.installation_id WHERE github_installations.workspace_id = $1 AND github_installation_repositories.installation_id = $2 AND github_installation_repositories.repository = $3)")
         .bind(&workspace).bind(body.installation_id).bind(&body.repository).fetch_one(state.tasks.database().pool()).await.map_err(|_| ApiError::internal(id))?;
     if !installed {
@@ -596,8 +602,21 @@ pub(crate) async fn delete_github_project_connection(
     .execute(&mut *tx)
     .await
     .map_err(|_| ApiError::internal(id))?;
+    let paused = sqlx::query(
+        "UPDATE github_issue_links SET sync_paused = 1 \
+         WHERE workspace_id = $1 AND sync_paused = 0 \
+         AND task_id IN (SELECT id FROM tasks WHERE workspace_id = $1 AND project_id = $2)",
+    )
+    .bind(&workspace)
+    .bind(&project)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ApiError::internal(id))?;
     if removed.rows_affected() > 0 {
         record_github_change(&mut tx, &workspace, "github.connection.deleted", id).await?;
+    }
+    if paused.rows_affected() > 0 {
+        record_github_change(&mut tx, &workspace, "github.work_item.paused", id).await?;
     }
     tx.commit().await.map_err(|_| ApiError::internal(id))?;
     Ok(StatusCode::NO_CONTENT)
@@ -1556,6 +1575,19 @@ async fn update_github_installation(
     let mut changed = false;
     if event == "installation" && action == "deleted" {
         changed |= sqlx::query(
+            "UPDATE github_issue_links SET sync_paused = 1 \
+             WHERE workspace_id = $1 AND sync_paused = 0 \
+             AND repository IN (SELECT repository FROM github_installation_repositories \
+             WHERE installation_id = $2)",
+        )
+        .bind(workspace)
+        .bind(installation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal(request_id))?
+        .rows_affected()
+            > 0;
+        changed |= sqlx::query(
             "DELETE FROM github_installations WHERE workspace_id = $1 AND installation_id = $2",
         )
         .bind(workspace)
@@ -1617,6 +1649,22 @@ async fn update_github_installation(
         {
             for repository in repositories {
                 if let Some(name) = repository.get("full_name").and_then(Value::as_str) {
+                    changed |= sqlx::query(
+                        "UPDATE github_issue_links SET sync_paused = 1 \
+                         WHERE workspace_id = $1 AND repository = $2 AND sync_paused = 0 \
+                         AND task_id IN (SELECT t.id FROM tasks t \
+                         JOIN github_project_connections c ON c.project_id = t.project_id \
+                         AND c.workspace_id = t.workspace_id \
+                         WHERE c.installation_id = $3 AND c.repository = $2)",
+                    )
+                    .bind(workspace)
+                    .bind(name)
+                    .bind(installation_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| ApiError::internal(request_id))?
+                    .rows_affected()
+                        > 0;
                     changed |= sqlx::query("DELETE FROM github_installation_repositories WHERE installation_id = $1 AND repository = $2")
                         .bind(installation_id).bind(name).execute(&mut *tx).await.map_err(|_| ApiError::internal(request_id))?.rows_affected() > 0;
                     changed |= sqlx::query("DELETE FROM github_project_connections WHERE installation_id = $1 AND repository = $2")
