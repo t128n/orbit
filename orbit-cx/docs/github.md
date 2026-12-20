@@ -1,6 +1,6 @@
 # Configure GitHub Enterprise hosts and polling sync
 
-Orbit-CX extends the upstream Orbit GitHub App integration in two ways: you can point an installation at any GitHub host, and a workspace can sync by polling instead of by inbound webhook. This page covers both, plus the connectivity and host-binding rules you need before you deploy either one.
+Orbit-CX extends the upstream Orbit GitHub App integration in two ways: you can point an installation at any GitHub host, and a workspace can sync by polling instead of by inbound webhook. This page covers both, plus the connectivity and host-binding rules you need before you deploy either one. Two-way issue sync works on any configured host and in both sync modes; see [Two-way issue sync](#two-way-issue-sync).
 
 ## Configure a custom GitHub host
 
@@ -55,7 +55,7 @@ A workspace can sync with GitHub through outbound API calls only. This mode suit
 
 In polling mode:
 
-- The GitHub App manifest leaves out webhook attributes and events, so GitHub does not validate that Orbit is reachable.
+- The GitHub App manifest leaves out webhook attributes and events, so GitHub does not validate that Orbit is reachable. GitHub still sends `installation` and `installation_repositories` events automatically; they are not listed in the manifest's `default_events` in either mode (webhook mode lists only `issues` and `pull_request`).
 - Orbit queries the GitHub REST and GraphQL APIs with installation tokens, which it generates from the App’s RSA private key.
 - Installations and repository access come from those API calls instead of installation webhook events.
 
@@ -82,6 +82,18 @@ Orbit fences writes and moves the workspace through a durable handoff, so a swit
 
 ## Limits of polling sync
 
-Polling is one-way. Orbit reads issues and pull requests from GitHub and never writes task changes back.
+Polling controls how Orbit receives GitHub changes. Issue-linked tasks still sync both ways: creating, updating, and importing issues use the outbound GitHub client in polling and webhook modes alike. Pull requests remain inbound-only and are never written back.
 
 A complete, successful poll can pause sync for an item whose project label disappeared, and Orbit keeps the task so that adding the label again resumes sync. A failed or partial poll is never treated as proof that a label was removed.
+
+## Two-way issue sync
+
+Two-way issue sync follows the upstream behavior and uses the configured GitHub host for both inbound and outbound API calls. Issue-linked tasks sync both ways: Orbit creates an issue through the explicit **Create GitHub issue** action, or automatically for new top-level tasks when the project's `push_new_tasks` setting is on (off by default). Automatic creation skips sub-issues, imported tasks, and tasks that already have a source URL; creating an issue explicitly replaces the task's source URL with the GitHub issue URL. Later title, description, and status changes are pushed to the issue: unstarted and started map to open, completed to closed with reason `completed`, and cancelled or duplicate to closed with reason `not_planned`. The marker Orbit adds to issues it creates is hidden and is not part of the task description.
+
+Project settings choose a connection mode: **Only issues with a label** (the default, allowing several projects to share a repository with different labels) or **All issues in this repository** (`import_all_issues`). An all-issues connection must be the only connection for that repository. In all-issues mode, pull requests still require the project label, remain read-only in Orbit, and sync inbound-only. Pull-request-linked tasks are always read-only and inbound-only.
+
+When both the local task and the GitHub issue changed, Orbit does not overwrite either side. The task shows a **GitHub sync conflict** badge with **Keep Orbit version** (push the local title, description, and status) and **Use GitHub version** (apply the issue to the task). Trashing or deleting an Orbit task leaves its GitHub issue open and unchanged; the link is kept, and a later matching GitHub event can restore the task.
+
+**Import existing issues** in project GitHub settings creates tasks for existing issues. It imports open issues by default, has an include-closed option, skips issues already linked to a task, shows progress, and can be cancelled. Orbit never imports existing issues automatically.
+
+The GitHub App needs Issues read-and-write permission (`issues: write`). New App registrations request write access; existing Apps must have their Issues permission changed to read-and-write in GitHub, and installation owners may need to approve the change. Without write permission, outbound issue changes fail with a visible GitHub sync error. Issues created by Orbit are authored by the App's bot user, not the Orbit user. All outbound calls use the API base derived from `ORBIT_GITHUB_URL` rather than hardcoding `https://api.github.com`.

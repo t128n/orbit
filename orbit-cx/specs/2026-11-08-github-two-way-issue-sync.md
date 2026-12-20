@@ -1,7 +1,7 @@
 # GitHub two-way issue sync
 
 - **Date:** 2026-11-08
-- **Status:** Draft — the five product decisions below were confirmed by the requester; implementation has not started.
+- **Status:** In progress — the five product decisions below were confirmed by the requester; implementation is on the feature branch, verification is not complete.
 - **Area:** Tasks / Integrations
 - **Applies to:** `apps/server`, `apps/web`, `apps/mobile`
 

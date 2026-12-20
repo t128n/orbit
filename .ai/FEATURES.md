@@ -52,8 +52,11 @@ Core files: `TasksPage.tsx`, `components/TaskList.tsx`, `components/TaskBoard.ts
 - The description is co-edited live like a docs page (`GET /tasks/{id}/collab`, `task_collab_docs` /
   `task_collab_updates`, the same hub keyed by `DocKey { Page | Task }`): cursors, presence avatars, a read-only
   preview until the first sync. Edits project into the task without a version bump; REST and GitHub writes replace the
-  live document. A GitHub-linked task is locked. Newly mentioned members get `description_mentioned` (again after 10
-  minutes, not while a mention is removed and added back).
+  live document. A pull-request-linked task is locked; an issue-linked task is editable and syncs title, description,
+  and status both ways with GitHub. Project GitHub settings offer labelled and all-issues (`import_all_issues`)
+  connection modes, opt-in pushing of new top-level tasks (`push_new_tasks`), and explicit import of existing issues.
+  Newly mentioned members get `description_mentioned` (again after 10 minutes, not while a mention is removed and added
+  back).
 - Files pasted, dropped or picked into the description or a comment become image/file blocks; they are task
   attachments with `inline = 1`, left out of the attachment list (which shows only older attachments). Images and files
   pasted into a task's description or comments from another task or a docs page are copied into the task (download,
