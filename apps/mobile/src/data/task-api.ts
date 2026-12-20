@@ -10,18 +10,31 @@ import {
   deleteLabel,
   deleteTaskAttachment,
   deleteTaskRelation,
+  githubProjectSettings,
   listCommentAttachments,
+  listGithubLinks,
   listTaskAttachments,
   listTaskRelations,
   listTasks,
+  pushTaskGithub,
+  resolveTaskGithub,
   uploadTaskAttachments,
 } from '@orbit/api/generated/sdk.gen'
-import type { AttachmentRecord, CreateTaskBody, NewTaskRelationType, TaskRelationRecord } from '@orbit/api/generated/types.gen'
+import type {
+  AttachmentRecord,
+  CreateTaskBody,
+  GithubLink,
+  GithubProjectSettings,
+  GithubQueued,
+  NewTaskRelationType,
+  TaskRelationRecord,
+} from '@orbit/api/generated/types.gen'
 
 import type { LabelRecord, OrbitClient, TaskRecord } from './orbit'
+import type { GithubResolution } from './task-github'
 import type { PickedFile } from './tasks'
 
-export type { AttachmentRecord, CreateTaskBody, NewTaskRelationType, TaskRelationRecord }
+export type { AttachmentRecord, CreateTaskBody, GithubLink, GithubProjectSettings, GithubQueued, NewTaskRelationType, TaskRelationRecord }
 
 const task = (client: OrbitClient, workspaceId: string, taskId: string) => ({ client, path: { workspace_id: workspaceId, task_id: taskId }, throwOnError: true as const })
 
@@ -139,4 +152,24 @@ export async function uploadInline(client: OrbitClient, workspaceId: string, tas
 
 export async function removeAttachment(client: OrbitClient, workspaceId: string, taskId: string, attachmentId: string): Promise<void> {
   await deleteTaskAttachment({ client, path: { workspace_id: workspaceId, task_id: taskId, attachment_id: attachmentId }, throwOnError: true })
+}
+
+/** The task's GitHub links: its source issue or pull request, plus any related pull requests. */
+export async function taskGithubLinks(client: OrbitClient, workspaceId: string, taskId: string): Promise<GithubLink[]> {
+  return (await listGithubLinks(task(client, workspaceId, taskId))).data
+}
+
+/** The project's GitHub connection settings; a connected project has a non-null `repository`. */
+export async function projectGithubConnection(client: OrbitClient, workspaceId: string, projectId: string): Promise<GithubProjectSettings> {
+  return (await githubProjectSettings({ client, path: { workspace_id: workspaceId, project_id: projectId }, throwOnError: true })).data
+}
+
+/** Queues creating a GitHub issue for the task. */
+export async function createGithubIssue(client: OrbitClient, workspaceId: string, taskId: string): Promise<GithubQueued> {
+  return (await pushTaskGithub(task(client, workspaceId, taskId))).data
+}
+
+/** Queues resolving a GitHub sync conflict with the Orbit or GitHub version. */
+export async function resolveGithubConflict(client: OrbitClient, workspaceId: string, taskId: string, resolution: GithubResolution): Promise<GithubQueued> {
+  return (await resolveTaskGithub({ ...task(client, workspaceId, taskId), body: { resolution } })).data
 }

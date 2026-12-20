@@ -6,6 +6,7 @@ import { Alert } from 'react-native'
 import { keys } from '../data/keys'
 import * as api from '../data/orbit'
 import * as taskApi from '../data/task-api'
+import { githubCreateIssueErrorMessage, githubResolveErrorMessage, type GithubResolution } from '../data/task-github'
 import { isVersionConflict, optimisticTask, parentErrorMessage, replaceTask, type TaskPatch } from '../data/tasks'
 import { useOrbit } from '../orbit-context'
 import { errorMessage } from '../session-context'
@@ -17,6 +18,8 @@ import { errorMessage } from '../session-context'
 export const taskKeys = {
   relations: (workspaceId: string, taskId: string) => [...keys.task(workspaceId, taskId), 'relations'] as const,
   attachments: (workspaceId: string, taskId: string) => [...keys.task(workspaceId, taskId), 'attachments'] as const,
+  githubLinks: (workspaceId: string, taskId: string) => [...keys.task(workspaceId, taskId), 'github-links'] as const,
+  githubProject: (workspaceId: string, projectId: string) => ['github-project', workspaceId, projectId] as const,
   commentAttachments: (workspaceId: string, taskId: string, commentId: string) => [...keys.comments(workspaceId, taskId), commentId, 'attachments'] as const,
   subIssues: (workspaceId: string, parentId: string) => [...keys.tasks(workspaceId), 'sub-issues', parentId] as const,
   search: (workspaceId: string, query: string) => [...keys.tasks(workspaceId), 'search', query] as const,
@@ -30,6 +33,53 @@ export function useTaskRelations(taskId: string) {
 export function useSubIssues(taskId: string) {
   const { client, workspaceId } = useOrbit()
   return useQuery({ queryKey: taskKeys.subIssues(workspaceId, taskId), queryFn: () => taskApi.subIssues(client, workspaceId, taskId) })
+}
+
+/** The task's GitHub links: its source issue or pull request, plus any related pull requests. */
+export function useTaskGithubLinks(taskId: string) {
+  const { client, workspaceId } = useOrbit()
+  return useQuery({ queryKey: taskKeys.githubLinks(workspaceId, taskId), queryFn: () => taskApi.taskGithubLinks(client, workspaceId, taskId) })
+}
+
+/** The project's GitHub connection settings, only fetched when the task has no GitHub source link. */
+export function useProjectGithubConnection(projectId: string | undefined, enabled: boolean) {
+  const { client, workspaceId } = useOrbit()
+  return useQuery({
+    queryKey: taskKeys.githubProject(workspaceId, projectId ?? ''),
+    queryFn: () => taskApi.projectGithubConnection(client, workspaceId, projectId!),
+    enabled: enabled && Boolean(projectId),
+  })
+}
+
+/** Creating a GitHub issue and resolving a sync conflict; both refresh the task and its links after success. */
+export function useTaskGithubActions(taskId: string) {
+  const { client, workspaceId } = useOrbit()
+  const queryClient = useQueryClient()
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: keys.task(workspaceId, taskId) })
+    void queryClient.invalidateQueries({ queryKey: keys.tasks(workspaceId) })
+    void queryClient.invalidateQueries({ queryKey: keys.taskActivity(workspaceId, taskId) })
+  }
+  const createIssue = useMutation({
+    mutationFn: () => taskApi.createGithubIssue(client, workspaceId, taskId),
+    onSuccess: () => {
+      refresh()
+      Alert.alert('GitHub issue creation queued', 'Orbit will create the GitHub issue and link it to this task shortly. Pull to refresh to see the result.')
+    },
+    onError: (error) => Alert.alert('Could not create the GitHub issue', githubCreateIssueErrorMessage(error)),
+  })
+  const resolve = useMutation({
+    mutationFn: (resolution: GithubResolution) => taskApi.resolveGithubConflict(client, workspaceId, taskId, resolution),
+    onSuccess: (_, resolution) => {
+      refresh()
+      Alert.alert(
+        resolution === 'orbit' ? 'Keeping the Orbit version' : 'Using the GitHub version',
+        resolution === 'orbit' ? 'Orbit will push this task to GitHub shortly.' : 'Orbit will pull the GitHub issue into this task shortly.',
+      )
+    },
+    onError: (error) => Alert.alert('Could not resolve the GitHub conflict', githubResolveErrorMessage(error)),
+  })
+  return { createIssue, resolve }
 }
 
 /** Files attached to the task itself, from before rich text. */

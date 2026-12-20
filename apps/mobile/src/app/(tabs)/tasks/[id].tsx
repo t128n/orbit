@@ -18,6 +18,7 @@ import {
   StatusChoices,
   TaskChoices,
 } from '../../../components/tasks/pickers'
+import { GithubSection } from '../../../components/tasks/GithubSection'
 import { DuplicateBanner, RelationsSection, SubIssuesSection } from '../../../components/tasks/sections'
 import { Sheet, useSheet } from '../../../components/tasks/Sheet'
 import { activityRows, buildFeed, type ActivityRow, type CommentThread, foldRun } from '../../../data/activity'
@@ -26,6 +27,7 @@ import { keys } from '../../../data/keys'
 import { markdownToText } from '../../../data/markdown'
 import * as api from '../../../data/orbit'
 import * as taskApi from '../../../data/task-api'
+import { canCreateGithubIssue, githubSourceLink, projectGithubConnected } from '../../../data/task-github'
 import {
   attachmentPath,
   bodyWithFiles,
@@ -44,7 +46,19 @@ import {
   splitInlineFiles,
   subIssueBody,
 } from '../../../data/tasks'
-import { useAdoptSubIssue, useCommentAttachments, useCreateTask, useRelationWrites, useSubIssues, useTaskAttachments, useTaskRelations, useTaskWrite } from '../../../hooks/tasks'
+import {
+  useAdoptSubIssue,
+  useCommentAttachments,
+  useCreateTask,
+  useProjectGithubConnection,
+  useRelationWrites,
+  useSubIssues,
+  useTaskAttachments,
+  useTaskGithubActions,
+  useTaskGithubLinks,
+  useTaskRelations,
+  useTaskWrite,
+} from '../../../hooks/tasks'
 import { useOrbit } from '../../../orbit-context'
 import { useLabels, usePeople, useProjects, useStatuses } from '../../../queries'
 import { errorMessage } from '../../../session-context'
@@ -120,6 +134,10 @@ export default function TaskScreen() {
   const relations = useTaskRelations(id)
   const subIssues = useSubIssues(id)
   const attachments = useTaskAttachments(id)
+  const githubLinks = useTaskGithubLinks(id)
+  const githubSource = githubSourceLink(githubLinks.data ?? [])
+  const projectGithub = useProjectGithubConnection(task.data?.project_id, githubLinks.isSuccess && !githubSource)
+  const githubActions = useTaskGithubActions(id)
   const commentFiles = useCommentAttachments(id, comments.data ?? [])
   const write = useTaskWrite(id)
   const relationWrites = useRelationWrites(id)
@@ -268,6 +286,7 @@ export default function TaskScreen() {
   const uploading = draftFiles.some((file) => !file.path)
   const readyFiles = draftFiles.flatMap((file) => (file.path ? [{ name: file.name, path: file.path, image: file.image }] : []))
   const sheet = sheets.sheet
+  const canCreateGithubIssueNow = githubLinks.isSuccess && canCreateGithubIssue(githubLinks.data ?? [], projectGithubConnected(projectGithub.data))
 
   return (
     <SafeAreaView edges={['left', 'right']} className="flex-1 bg-background">
@@ -277,7 +296,7 @@ export default function TaskScreen() {
           contentContainerClassName="px-3.5 pt-4 pb-7 gap-3.5"
           keyboardShouldPersistTaps="handled"
           refreshControl={
-            <PullRefresh onRefresh={() => Promise.all([task.refetch(), comments.refetch(), activity.refetch(), relations.refetch(), subIssues.refetch(), attachments.refetch()])} />
+            <PullRefresh onRefresh={() => Promise.all([task.refetch(), comments.refetch(), activity.refetch(), relations.refetch(), subIssues.refetch(), attachments.refetch(), githubLinks.refetch()])} />
           }
         >
           <View>
@@ -410,6 +429,17 @@ export default function TaskScreen() {
               </View>
             </PropertyGroup>
           </View>
+
+          <GithubSection
+            links={githubLinks.data ?? []}
+            failed={githubLinks.isError}
+            onRetry={() => void githubLinks.refetch()}
+            canCreateIssue={canCreateGithubIssueNow}
+            creatingIssue={githubActions.createIssue.isPending}
+            onCreateIssue={() => githubActions.createIssue.mutate()}
+            resolving={githubActions.resolve.isPending ? (githubActions.resolve.variables ?? null) : null}
+            onResolve={(resolution) => githubActions.resolve.mutate(resolution)}
+          />
 
           <View>
             <Text className="font-noto-semibold text-[14px] leading-[20px] mb-2">Activity</Text>
